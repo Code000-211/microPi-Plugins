@@ -1,0 +1,16 @@
+{
+  "name": "micropi-plugins",
+  "version": "0.1.0",
+  "description": "Official plugin collection for microPi (upi): persistent SQLite FTS5 memory and FastXiV local arXiv search.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Code000-211/microPi-Plugins.git"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/memory",
+      "./extensions/fastxiv"
+    ]
+  }
+}
