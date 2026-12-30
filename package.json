@@ -11,6 +11,9 @@
     "extensions": [
       "./extensions/memory",
       "./extensions/fastxiv"
+    ],
+    "skills": [
+      "./skills"
     ]
   }
 }

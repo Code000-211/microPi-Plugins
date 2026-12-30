@@ -9,6 +9,10 @@ Official optional Go extensions for [microPi](https://github.com/Code000-211/mic
 | **Memory** | `extensions/memory` | `memory_recall`, `memory_propose`, `memory_flag_stale` | `/memory` | Persistent SQLite FTS5 project + system-wide memory with human-approved proposals, cache-preserving auto-recall, and staleness tracking. |
 | **FastXiV** | `extensions/fastxiv` | `arxiv_search`, `arxiv_paper`, `arxiv_related`, `arxiv_fetch` | `/fastxiv` | Local arXiv paper harvester & sub-millisecond search (BM25 + entity graph + Personalized PageRank + OpenAlex citation prior) with on-demand Markdown/HTML/PDF/LaTeX download. |
 
+## Included Skills (`skills/`)
+
+- **Lean-Driven Development (`lean-*`)**: `lean-grill`, `lean-arch`, `lean-tickets`, `lean-implement`, `lean-tdd`, `lean-review`, `lean-debug` — full Lean 4 specification, TDD, and phase-gated debugging skill suite (see [skills/README.md](skills/README.md)).
+
 ## Installation
 
 Install the full plugin pack directly in `upi`:
