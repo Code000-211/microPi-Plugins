@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "title": "fastxiv",
+  "file": "fastxiv.json",
+  "settings": [
+    {
+      "key": "enabled",
+      "label": "Enabled",
+      "description": "Enable FastXiV arXiv search and library tools",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "dataDir",
+      "label": "Data directory",
+      "description": "Directory for FastXiV index data (empty uses FASTXIV_DATA, XDG_DATA_HOME/fastxiv, or ~/.local/share/fastxiv)",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "categories",
+      "label": "Categories",
+      "description": "Comma-separated arXiv categories or archive wildcards (e.g. cs.AI, math.*, or all)",
+      "type": "stringList",
+      "default": ["cs.AI", "cs.CL", "cs.LG", "cs.IR", "cs.MA", "cs.NE", "stat.ML"]
+    },
+    {
+      "key": "prior",
+      "label": "Citation prior",
+      "description": "Weight applied to citation counts when re-ranking matches (0 disables)",
+      "type": "float",
+      "default": 0.2,
+      "min": 0
+    },
+    {
+      "key": "pool",
+      "label": "Re-rank pool",
+      "description": "Number of top text matches re-ranked when citations are loaded",
+      "type": "int",
+      "default": 200,
+      "min": 1
+    }
+  ]
+}

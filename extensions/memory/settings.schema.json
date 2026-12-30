@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "title": "memory",
+  "file": "memory.json",
+  "settings": [
+    {
+      "key": "enabled",
+      "label": "Enabled",
+      "description": "Enable persistent memory tools and turn-start recall",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "autoRecall",
+      "label": "Auto-recall",
+      "description": "Inject matching verified memories before each turn",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "autoRecallLimit",
+      "label": "Auto-recall limit",
+      "description": "Maximum number of memories injected on auto-recall",
+      "type": "int",
+      "default": 5,
+      "min": 1
+    },
+    {
+      "key": "autoRecallMaxChars",
+      "label": "Auto-recall max chars",
+      "description": "Maximum total characters injected on auto-recall",
+      "type": "int",
+      "default": 2000,
+      "min": 1
+    },
+    {
+      "key": "autoRecallMinScore",
+      "label": "Auto-recall min score",
+      "description": "Minimum weighted BM25 score required for turn-start auto-recall hits",
+      "type": "float",
+      "default": 5.0,
+      "min": 0
+    },
+    {
+      "key": "reviewIntervalDays",
+      "label": "Review interval (days)",
+      "description": "Days before a verified memory becomes due for human re-review (0 disables)",
+      "type": "int",
+      "default": 30,
+      "min": 0
+    },
+    {
+      "key": "includeSystemInRecall",
+      "label": "Include system memories",
+      "description": "Include system-scoped memories during project recall",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "checkFileStaleness",
+      "label": "Check file staleness",
+      "description": "Verify stored evidence file hashes against the working tree on recall",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "secretGuard",
+      "label": "Secret guard",
+      "description": "Action when secrets or opt-in PII are detected on writes",
+      "type": "choice",
+      "default": "block",
+      "choices": ["block", "redact", "off"]
+    },
+    {
+      "key": "secretGuardPII",
+      "label": "Secret guard PII",
+      "description": "Scan writes for emails, private IPs, and SSH hostnames",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "secretGuardAllowlist",
+      "label": "Secret guard allowlist",
+      "description": "Comma-separated secret-guard rule IDs exempt from enforcement",
+      "type": "stringList",
+      "default": []
+    },
+    {
+      "key": "similarityThreshold",
+      "label": "Similarity threshold",
+      "description": "Overlap score threshold in (0, 1] for near-duplicate and tombstone warnings",
+      "type": "float",
+      "default": 0.55,
+      "min": 0.01,
+      "max": 1
+    }
+  ]
+}
