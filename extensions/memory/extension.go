@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/Code000-211/microPi-Plugins/extensions/memory/internal/memory"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -183,24 +184,225 @@ func syncTools(ctx sdk.Context) {
 }
 
 func containFileInCWD(cwd, rel string) (string, bool) {
-	cwd = strings.TrimSpace(cwd)
-	rel = strings.TrimSpace(rel)
-	if cwd == "" || rel == "" || filepath.IsAbs(rel) {
-		return "", false
+	return memory.ContainPathInRoot(cwd, rel)
+}
+
+func sessionProvenance(ctx sdk.Context) (sessionID, entryID string) {
+	defer func() { _ = recover() }()
+	if id, err := ctx.GetSessionID(); err == nil {
+		sessionID = strings.TrimSpace(id)
 	}
-	absCWD, err := filepath.Abs(cwd)
-	if err != nil {
-		return "", false
+	if leaf, err := ctx.SessionManager().GetLeafID(); err == nil && leaf != nil {
+		entryID = strings.TrimSpace(*leaf)
 	}
-	full, err := filepath.Abs(filepath.Join(absCWD, rel))
-	if err != nil {
-		return "", false
+	return sessionID, entryID
+}
+
+func resolvePathInCWD(cwd, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || filepath.IsAbs(p) || strings.TrimSpace(cwd) == "" {
+		return p
 	}
-	within, err := filepath.Rel(absCWD, full)
-	if err != nil || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
-		return "", false
+	return filepath.Join(cwd, p)
+}
+
+func restAfterTokens(raw string, count int) string {
+	s := strings.TrimSpace(raw)
+	for range count {
+		idx := strings.IndexAny(s, " \t\r\n")
+		if idx < 0 {
+			return ""
+		}
+		s = strings.TrimSpace(s[idx:])
 	}
-	return full, true
+	return s
+}
+
+func parseConfirmArgs(args []string) (id string, dropMissing bool, ok bool) {
+	for _, a := range args {
+		switch a {
+		case "--drop-missing":
+			dropMissing = true
+		default:
+			if strings.HasPrefix(a, "-") || id != "" {
+				return "", false, false
+			}
+			id = a
+		}
+	}
+	if id == "" {
+		return "", false, false
+	}
+	return id, dropMissing, true
+}
+
+func splitExportArgs(raw string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	quote := rune(0)
+	runes := []rune(raw)
+
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch quote {
+		case '\'':
+			if r == '\'' {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case '"':
+			if r == '"' {
+				quote = 0
+			} else if r == '\\' {
+				if i+1 >= len(runes) {
+					return nil, fmt.Errorf("unclosed double quote")
+				}
+				next := runes[i+1]
+				if next == '"' || next == '\\' {
+					cur.WriteRune(next)
+					i++
+				} else {
+					cur.WriteRune(r)
+				}
+			} else {
+				cur.WriteRune(r)
+			}
+		default:
+			switch {
+			case unicode.IsSpace(r):
+				if inToken {
+					args = append(args, cur.String())
+					cur.Reset()
+					inToken = false
+				}
+			case r == '\'' || r == '"':
+				quote = r
+				inToken = true
+			case r == '\\':
+				if i+1 >= len(runes) {
+					return nil, fmt.Errorf("trailing backslash")
+				}
+				i++
+				cur.WriteRune(runes[i])
+				inToken = true
+			default:
+				cur.WriteRune(r)
+				inToken = true
+			}
+		}
+	}
+	if quote == '\'' {
+		return nil, fmt.Errorf("unclosed single quote")
+	}
+	if quote == '"' {
+		return nil, fmt.Errorf("unclosed double quote")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+func parseExportArgs(args []string, cwd string) (targetPath string, format memory.ExportFormat, scope string, once bool, err error) {
+	scope = "project"
+	hasPath := false
+	formatSet := false
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		switch {
+		case tok == "--once":
+			once = true
+		case tok == "--format":
+			if i+1 >= len(args) {
+				return "", "", "", false, fmt.Errorf("missing value for --format (expected md or json)")
+			}
+			i++
+			format = memory.ExportFormat(strings.ToLower(strings.TrimSpace(args[i])))
+			formatSet = true
+		case strings.HasPrefix(tok, "--format="):
+			format = memory.ExportFormat(strings.ToLower(strings.TrimSpace(strings.TrimPrefix(tok, "--format="))))
+			formatSet = true
+		case tok == "--scope":
+			if i+1 >= len(args) {
+				return "", "", "", false, fmt.Errorf("missing value for --scope (expected project or system)")
+			}
+			i++
+			scope = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(tok, "--scope="):
+			scope = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(tok, "--scope=")))
+		case strings.HasPrefix(tok, "-"):
+			return "", "", "", false, fmt.Errorf("unknown flag %q", tok)
+		default:
+			if hasPath {
+				return "", "", "", false, fmt.Errorf("unexpected extra argument %q", tok)
+			}
+			if strings.TrimSpace(tok) == "" {
+				return "", "", "", false, fmt.Errorf("export target path cannot be empty")
+			}
+			targetPath = tok
+			hasPath = true
+		}
+	}
+	if !hasPath {
+		return "", "", "", false, fmt.Errorf("missing export target path")
+	}
+	if scope != "project" && scope != "system" {
+		return "", "", "", false, fmt.Errorf("invalid scope %q (expected project or system)", scope)
+	}
+	if !formatSet {
+		if strings.EqualFold(filepath.Ext(targetPath), ".md") {
+			format = memory.ExportFormatMD
+		} else {
+			format = memory.ExportFormatJSON
+		}
+	}
+	if !format.Valid() {
+		return "", "", "", false, fmt.Errorf("invalid format %q (expected md or json)", format)
+	}
+	return resolvePathInCWD(cwd, targetPath), format, scope, once, nil
+}
+
+func formatSecretError(action string, err error) (string, bool) {
+	var se *memory.SecretDetectedError
+	if errors.As(err, &se) {
+		msg := fmt.Sprintf("%s blocked: secret/credential detected", action)
+		if len(se.RuleIDs) > 0 {
+			msg += fmt.Sprintf(" (rules: %s", strings.Join(se.RuleIDs, ", "))
+			if len(se.Fields) > 0 {
+				msg += fmt.Sprintf("; fields: %s", strings.Join(se.Fields, ", "))
+			}
+			msg += ")"
+		}
+		return msg + ". Remove the secret and retry.", true
+	}
+	if errors.Is(err, memory.ErrSecretDetected) {
+		return fmt.Sprintf("%s blocked: secret/credential detected. Remove the secret and retry.", action), true
+	}
+	return "", false
+}
+
+func formatSimilarWarnings(verified, tombstones []memory.SimilarMatch) string {
+	var parts []string
+	if len(verified) > 0 {
+		items := make([]string, 0, len(verified))
+		for _, m := range verified {
+			items = append(items, fmt.Sprintf("%s (%.2f)", m.ID, m.Score))
+		}
+		parts = append(parts, "Similar verified: "+strings.Join(items, ", ")+".")
+	}
+	if len(tombstones) > 0 {
+		items := make([]string, 0, len(tombstones))
+		for _, m := range tombstones {
+			items = append(items, fmt.Sprintf("%s (%.2f)", m.ID, m.Score))
+		}
+		parts = append(parts, "Similar tombstones: "+strings.Join(items, ", ")+".")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " " + strings.Join(parts, " ")
 }
 
 func textResult(text string, isError bool) map[string]any {
@@ -255,10 +457,13 @@ func Extension() *sdk.Extension {
 		if settings.CheckFileStaleness {
 			repoRoot = cwd
 		}
+		sessionID, _ := sessionProvenance(ctx)
 		res, err := h.Recall(context.Background(), memory.RecallQuery{
 			Query:         prompt,
 			Limit:         settings.AutoRecallLimit,
 			MaxChars:      settings.AutoRecallMaxChars,
+			MinScore:      settings.AutoRecallMinScore,
+			SessionID:     sessionID,
 			IncludeSystem: settings.IncludeSystemInRecall,
 			RepoRoot:      repoRoot,
 		})
@@ -322,10 +527,12 @@ func Extension() *sdk.Extension {
 			if settings.CheckFileStaleness {
 				repoRoot = cwd
 			}
+			sessionID, _ := sessionProvenance(ctx)
 			res, err := h.Recall(context.Background(), memory.RecallQuery{
 				Query:         args.Query,
 				Kind:          args.Kind,
 				Limit:         args.Limit,
+				SessionID:     sessionID,
 				IncludeSystem: settings.IncludeSystemInRecall,
 				RepoRoot:      repoRoot,
 			})
@@ -359,6 +566,18 @@ func Extension() *sdk.Extension {
 				"evidence_body": map[string]any{"type": "string", "description": "Verbatim source evidence supporting this claim (quote, command output, or user statement)."},
 				"source_kind":   map[string]any{"type": "string", "enum": []string{"user_prompt", "tool_result", "file_quote"}, "description": "Origin of the evidence (default tool_result)."},
 				"file_paths":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repository-relative file paths this claim depends on."},
+				"links": map[string]any{
+					"type":        "array",
+					"description": "Optional typed links attached to this candidate (inert until human approval).",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"target_id": map[string]any{"type": "string", "description": "Target memory ID (e.g. mem_...)."},
+							"rel_type":  map[string]any{"type": "string", "enum": []string{"ruled_out_by", "depends_on"}, "description": "Directed relation type."},
+						},
+						"required": []string{"target_id", "rel_type"},
+					},
+				},
 			},
 			"required": []string{"target", "kind", "subject", "predicate", "value", "evidence_body"},
 		},
@@ -369,14 +588,15 @@ func Extension() *sdk.Extension {
 				return textResult("Persistent memory is disabled (opt-in via /memory enable or MICROPI_MEMORY=on).", true), nil
 			}
 			var args struct {
-				Target       string            `json:"target"`
-				Kind         memory.Kind       `json:"kind"`
-				Subject      string            `json:"subject"`
-				Predicate    string            `json:"predicate"`
-				Value        string            `json:"value"`
-				EvidenceBody string            `json:"evidence_body"`
-				SourceKind   memory.SourceKind `json:"source_kind"`
-				FilePaths    []string          `json:"file_paths"`
+				Target       string             `json:"target"`
+				Kind         memory.Kind        `json:"kind"`
+				Subject      string             `json:"subject"`
+				Predicate    string             `json:"predicate"`
+				Value        string             `json:"value"`
+				EvidenceBody string             `json:"evidence_body"`
+				SourceKind   memory.SourceKind  `json:"source_kind"`
+				FilePaths    []string           `json:"file_paths"`
+				Links        []memory.LinkInput `json:"links"`
 			}
 			if err := decodeParams(params, &args); err != nil {
 				return textResult("Invalid parameters: "+err.Error(), true), nil
@@ -390,7 +610,9 @@ func Extension() *sdk.Extension {
 			}
 			cwd := ctx.Cwd()
 			hashes := map[string]string{}
+			gitCommit := ""
 			if target == "project" {
+				gitCommit = memory.GitHeadCommit(context.Background(), cwd)
 				for _, rel := range args.FilePaths {
 					if full, ok := containFileInCWD(cwd, rel); ok {
 						if digest, err := memory.HashFile(full); err == nil {
@@ -411,6 +633,7 @@ func Extension() *sdk.Extension {
 			if err != nil {
 				return textResult("Memory store error: "+err.Error(), true), nil
 			}
+			sessionID, entryID := sessionProvenance(ctx)
 			res, err := h.Propose(context.Background(), memory.ProposalInput{
 				Kind:         args.Kind,
 				Subject:      args.Subject,
@@ -418,12 +641,19 @@ func Extension() *sdk.Extension {
 				Value:        args.Value,
 				SourceKind:   args.SourceKind,
 				EvidenceBody: args.EvidenceBody,
+				SessionID:    sessionID,
+				EntryID:      entryID,
 				FilePaths:    args.FilePaths,
 				FileHashes:   hashes,
+				GitCommit:    gitCommit,
+				Links:        args.Links,
 			})
 			if err != nil {
 				if errors.Is(err, memory.ErrTombstoned) {
 					return textResult("Proposal blocked: this value was previously rejected or retracted by the user.", true), nil
+				}
+				if msg, ok := formatSecretError("Proposal", err); ok {
+					return textResult(msg, true), nil
 				}
 				return textResult("Proposal failed: "+err.Error(), true), nil
 			}
@@ -432,6 +662,7 @@ func Extension() *sdk.Extension {
 			if len(res.ConflictIDs) > 0 {
 				msg += fmt.Sprintf(" Conflicts with existing verified memories: %s.", strings.Join(res.ConflictIDs, ", "))
 			}
+			msg += formatSimilarWarnings(res.SimilarVerified, res.SimilarTombstones)
 			return textResult(msg, false), nil
 		},
 	})
@@ -470,6 +701,9 @@ func Extension() *sdk.Extension {
 				return textResult("Flag failed: "+err.Error(), true), nil
 			}
 			if err := h.FlagStale(context.Background(), memory.ActorAgent, args.ID, args.Reason); err != nil {
+				if msg, ok := formatSecretError("Flag", err); ok {
+					return textResult(msg, true), nil
+				}
 				return textResult("Flag failed: "+err.Error(), true), nil
 			}
 			st.updateStatus(ctx)
@@ -477,7 +711,7 @@ func Extension() *sdk.Extension {
 		},
 	})
 
-	ext.Command("memory", "Manage opt-in persistent project & system memory (enable|disable|status|review|due|confirm|approve|reject|retract|add|list|forget|audit|rebuild)", func(ctx sdk.Context, rawArgs string) error {
+	ext.Command("memory", "Manage opt-in persistent project & system memory (enable|disable|status|review|due|confirm|diff|approve|reject|retract|edit|add|link|unlink|export|exports|import|list|forget|audit|rebuild)", func(ctx sdk.Context, rawArgs string) error {
 		bg := context.Background()
 		cwd := ctx.Cwd()
 		fields := strings.Fields(strings.TrimSpace(rawArgs))
@@ -548,6 +782,7 @@ func Extension() *sdk.Extension {
 
 		switch sub {
 		case "review":
+			settings := memory.LoadSettings()
 			pc, err := h.List(bg, memory.StatusCandidate)
 			if err != nil {
 				return err
@@ -565,10 +800,25 @@ func Extension() *sdk.Extension {
 			fmt.Fprintf(&b, "Pending memory candidates (%d):\n", len(cands))
 			for _, m := range cands {
 				scopeTag := "project"
+				ch := h
 				if m.ScopeKey == memory.ScopeSystem {
 					scopeTag = "system"
+					ch = sh
 				}
 				fmt.Fprintf(&b, "- %s [%s|%s] %s (%s): %s\n", m.ID, scopeTag, m.Kind, m.Subject, m.Predicate, m.Value)
+				if verified, tombstones, simErr := ch.FindSimilarForMemory(bg, m.ID, settings.IncludeSystemInRecall, settings.SimilarityThreshold); simErr == nil {
+					for _, s := range verified {
+						fmt.Fprintf(&b, "  similar verified: %s (%.2f)\n", s.ID, s.Score)
+					}
+					for _, s := range tombstones {
+						fmt.Fprintf(&b, "  similar tombstone: %s (%.2f)\n", s.ID, s.Score)
+					}
+				}
+				if taints, taintErr := ch.CandidateTaints(bg, m.ID); taintErr == nil {
+					for _, t := range taints {
+						fmt.Fprintf(&b, "  taint: %s\n", t.Reason)
+					}
+				}
 			}
 			b.WriteString("Use `/memory approve <id> [supersedes_id]` or `/memory reject <id> [reason]`.")
 			ctx.Notify(b.String(), "info")
@@ -597,25 +847,56 @@ func Extension() *sdk.Extension {
 				}
 				fmt.Fprintf(&b, "- %s [%s|%s] %s (%s): %s\n", m.ID, scopeTag, m.Kind, m.Subject, m.Predicate, m.Value)
 			}
-			b.WriteString("Use `/memory confirm <id>`, `/memory retract <id> [reason]`, or `/memory forget <id>`.")
+			b.WriteString("Use `/memory confirm <id> [--drop-missing]`, `/memory diff <id>`, `/memory retract <id> [reason]`, or `/memory forget <id>`.")
 			ctx.Notify(b.String(), "info")
 			return nil
 
 		case "confirm":
+			id, dropMissing, ok := parseConfirmArgs(fields[1:])
+			if !ok {
+				ctx.Notify("Usage: /memory confirm <id> [--drop-missing]", "warning")
+				return nil
+			}
+			targetH, err := st.handleForID(bg, cwd, id)
+			if err != nil {
+				return err
+			}
+			opts := memory.ConfirmOptions{DropMissing: dropMissing}
+			if targetH.ScopeKey() != memory.ScopeSystem {
+				opts.RepoRoot = cwd
+			}
+			m, err := targetH.ConfirmReviewedWithOptions(bg, memory.ActorHuman, id, opts)
+			if err != nil {
+				var mce *memory.MissingCitedFilesError
+				if errors.As(err, &mce) {
+					ctx.Notify(fmt.Sprintf("Cannot confirm %s: cited files are missing on disk (%s). Use `/memory retract %s`, `/memory edit %s <new value>`, or `/memory confirm %s --drop-missing`.",
+						id, strings.Join(mce.Paths, ", "), id, id, id), "warning")
+					return nil
+				}
+				return err
+			}
+			st.updateStatus(ctx)
+			ctx.Notify(fmt.Sprintf("Confirmed %s (%s: %s) still valid.", m.ID, m.Subject, m.Value), "info")
+			return nil
+
+		case "diff":
 			if len(fields) < 2 {
-				ctx.Notify("Usage: /memory confirm <id>", "warning")
+				ctx.Notify("Usage: /memory diff <id>", "warning")
 				return nil
 			}
 			targetH, err := st.handleForID(bg, cwd, fields[1])
 			if err != nil {
 				return err
 			}
-			m, err := targetH.ConfirmReviewed(bg, memory.ActorHuman, fields[1])
+			diff, err := targetH.DiffMemory(bg, fields[1], cwd)
 			if err != nil {
 				return err
 			}
-			st.updateStatus(ctx)
-			ctx.Notify(fmt.Sprintf("Confirmed %s (%s: %s) still valid.", m.ID, m.Subject, m.Value), "info")
+			if strings.TrimSpace(diff) == "" {
+				ctx.Notify("No changes since recorded commit.", "info")
+				return nil
+			}
+			ctx.Notify(diff, "info")
 			return nil
 
 		case "approve":
@@ -690,6 +971,184 @@ func Extension() *sdk.Extension {
 			ctx.Notify(fmt.Sprintf("Deleted %s and cascaded removal to index and exports.", fields[1]), "info")
 			return nil
 
+		case "edit":
+			if len(fields) < 3 {
+				ctx.Notify("Usage: /memory edit <id> <new value>", "warning")
+				return nil
+			}
+			newValue := restAfterTokens(rawArgs, 2)
+			targetH, err := st.handleForID(bg, cwd, fields[1])
+			if err != nil {
+				return err
+			}
+			m, err := targetH.Edit(bg, memory.ActorHuman, fields[1], newValue, "human edit via /memory edit")
+			if err != nil {
+				if msg, ok := formatSecretError("Edit", err); ok {
+					ctx.Notify(msg, "warning")
+					return nil
+				}
+				return err
+			}
+			st.updateStatus(ctx)
+			ctx.Notify(fmt.Sprintf("Updated %s (%s: %s).", m.ID, m.Subject, m.Value), "info")
+			return nil
+
+		case "link":
+			if len(fields) < 4 {
+				ctx.Notify("Usage: /memory link <from_id> <ruled_out_by|depends_on> <to_id>", "warning")
+				return nil
+			}
+			rel := memory.LinkType(strings.ToLower(fields[2]))
+			if !rel.Valid() {
+				ctx.Notify(fmt.Sprintf("Invalid link type %q (expected ruled_out_by or depends_on).", fields[2]), "warning")
+				return nil
+			}
+			targetH, err := st.handleForID(bg, cwd, fields[1])
+			if err != nil {
+				return err
+			}
+			link, err := targetH.AddLink(bg, memory.ActorHuman, fields[1], rel, fields[3])
+			if err != nil {
+				return err
+			}
+			ctx.Notify(fmt.Sprintf("Linked %s --%s--> %s.", link.FromID, link.RelType, link.ToID), "info")
+			return nil
+
+		case "unlink":
+			if len(fields) < 4 {
+				ctx.Notify("Usage: /memory unlink <from_id> <ruled_out_by|depends_on> <to_id>", "warning")
+				return nil
+			}
+			rel := memory.LinkType(strings.ToLower(fields[2]))
+			if !rel.Valid() {
+				ctx.Notify(fmt.Sprintf("Invalid link type %q (expected ruled_out_by or depends_on).", fields[2]), "warning")
+				return nil
+			}
+			targetH, err := st.handleForID(bg, cwd, fields[1])
+			if err != nil {
+				return err
+			}
+			if err := targetH.RemoveLink(bg, memory.ActorHuman, fields[1], rel, fields[3]); err != nil {
+				return err
+			}
+			ctx.Notify(fmt.Sprintf("Removed link %s --%s--> %s.", fields[1], rel, fields[3]), "info")
+			return nil
+
+		case "export":
+			exportTokens, err := splitExportArgs(restAfterTokens(rawArgs, 1))
+			if err != nil {
+				ctx.Notify(fmt.Sprintf("Usage: /memory export [--format md|json] [--scope project|system] [--once] <path> (%v)", err), "warning")
+				return nil
+			}
+			targetPath, format, scope, once, err := parseExportArgs(exportTokens, cwd)
+			if err != nil {
+				ctx.Notify(fmt.Sprintf("Usage: /memory export [--format md|json] [--scope project|system] [--once] <path> (%v)", err), "warning")
+				return nil
+			}
+			targetH := h
+			if scope == "system" {
+				targetH = sh
+			}
+			if err := targetH.ExportScopeWithFormat(bg, targetPath, format, once); err != nil {
+				return err
+			}
+			mode := "registered persistent export"
+			if once {
+				mode = "wrote one-shot export"
+			}
+			ctx.Notify(fmt.Sprintf("Exported %s (%s) to %s (%s).", scope, format, targetPath, mode), "info")
+			return nil
+
+		case "exports":
+			action := "list"
+			if len(fields) >= 2 {
+				action = strings.ToLower(fields[1])
+			}
+			switch action {
+			case "list":
+				var b strings.Builder
+				count := 0
+				for _, pair := range []struct {
+					label string
+					h     *memory.ScopedHandle
+				}{{"project", h}, {"system", sh}} {
+					copies, err := pair.h.ListExportCopies(bg)
+					if err != nil {
+						return err
+					}
+					for _, c := range copies {
+						fmt.Fprintf(&b, "- %s [%s|%s] %s (%s)\n", c.ID, pair.label, c.Format, c.TargetPath, c.ExportedAt.Format("2006-01-02T15:04:05Z"))
+						count++
+					}
+				}
+				if count == 0 {
+					ctx.Notify("No registered persistent exports.", "info")
+					return nil
+				}
+				ctx.Notify(strings.TrimRight(b.String(), "\n"), "info")
+				return nil
+			case "remove":
+				if len(fields) < 3 {
+					ctx.Notify("Usage: /memory exports remove <id|path>", "warning")
+					return nil
+				}
+				arg := restAfterTokens(rawArgs, 2)
+				resolved := resolvePathInCWD(cwd, arg)
+				removed := false
+				for _, targetH := range []*memory.ScopedHandle{h, sh} {
+					if err := targetH.RemoveExportCopy(bg, arg); err == nil {
+						removed = true
+						break
+					} else if !errors.Is(err, memory.ErrNotFound) {
+						return err
+					}
+					if resolved != arg {
+						if err := targetH.RemoveExportCopy(bg, resolved); err == nil {
+							removed = true
+							break
+						} else if !errors.Is(err, memory.ErrNotFound) {
+							return err
+						}
+					}
+				}
+				if !removed {
+					return memory.ErrNotFound
+				}
+				ctx.Notify(fmt.Sprintf("Removed export registration %s.", arg), "info")
+				return nil
+			default:
+				ctx.Notify("Usage: /memory exports [list|remove <id|path>]", "warning")
+				return nil
+			}
+
+		case "import":
+			if len(fields) < 3 {
+				ctx.Notify("Usage: /memory import <project|system> <path>", "warning")
+				return nil
+			}
+			scope := strings.ToLower(fields[1])
+			if scope != "project" && scope != "system" {
+				ctx.Notify("Usage: /memory import <project|system> <path> (explicit scope required)", "warning")
+				return nil
+			}
+			targetH := h
+			if scope == "system" {
+				targetH = sh
+			}
+			importPath := resolvePathInCWD(cwd, restAfterTokens(rawArgs, 2))
+			res, err := targetH.ImportFile(bg, memory.ActorHuman, importPath)
+			if err != nil {
+				return err
+			}
+			st.updateStatus(ctx)
+			msg := fmt.Sprintf("Imported %d candidate(s) into %s (skipped_duplicates=%d, skipped_tombstoned=%d, blocked_secrets=%d).",
+				len(res.Imported), scope, res.SkippedDuplicates, res.SkippedTombstoned, res.BlockedSecrets)
+			if len(res.Errors) > 0 {
+				msg += "\nErrors:\n- " + strings.Join(res.Errors, "\n- ")
+			}
+			ctx.Notify(msg, "info")
+			return nil
+
 		case "add":
 			rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawArgs), fields[0]))
 			targetH := h
@@ -717,6 +1176,10 @@ func Extension() *sdk.Extension {
 			if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
 				ev = strings.TrimSpace(parts[3])
 			}
+			gitCommit := ""
+			if targetH == h {
+				gitCommit = memory.GitHeadCommit(bg, cwd)
+			}
 			res, err := targetH.AddHuman(bg, memory.ProposalInput{
 				Kind:         kind,
 				Subject:      strings.TrimSpace(parts[0]),
@@ -724,8 +1187,13 @@ func Extension() *sdk.Extension {
 				Value:        strings.TrimSpace(parts[2]),
 				SourceKind:   memory.SourceManual,
 				EvidenceBody: ev,
+				GitCommit:    gitCommit,
 			})
 			if err != nil {
+				if msg, ok := formatSecretError("Add", err); ok {
+					ctx.Notify(msg, "warning")
+					return nil
+				}
 				return err
 			}
 			ctx.Notify(fmt.Sprintf("Added verified memory %s.", res.Memory.ID), "info")
@@ -802,7 +1270,7 @@ func Extension() *sdk.Extension {
 			return nil
 
 		default:
-			ctx.Notify(fmt.Sprintf("Unknown /memory subcommand %q (use: enable, disable, status, review, due, confirm, approve, reject, retract, add, list, forget, audit, rebuild)", sub), "warning")
+			ctx.Notify(fmt.Sprintf("Unknown /memory subcommand %q (use: enable, disable, status, review, due, confirm, diff, approve, reject, retract, edit, add, link, unlink, export, exports, import, list, forget, audit, rebuild)", sub), "warning")
 			return nil
 		}
 	})

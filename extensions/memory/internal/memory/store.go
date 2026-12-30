@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 const schemaV1SQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -30,30 +30,33 @@ CREATE TABLE IF NOT EXISTS evidence (
 	entry_id         TEXT NOT NULL DEFAULT '',
 	file_paths_json  TEXT NOT NULL DEFAULT '[]',
 	file_hashes_json TEXT NOT NULL DEFAULT '{}',
+	git_commit       TEXT NOT NULL DEFAULT '',
 	created_at       TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_scope ON evidence(scope_key);
 
 CREATE TABLE IF NOT EXISTS memories (
-	id                   TEXT PRIMARY KEY,
-	scope_key            TEXT NOT NULL,
-	kind                 TEXT NOT NULL,
-	subject              TEXT NOT NULL,
-	predicate            TEXT NOT NULL,
-	value                TEXT NOT NULL,
-	canonical_key        TEXT NOT NULL,
-	status               TEXT NOT NULL,
-	valid_from           TEXT NOT NULL,
-	valid_to             TEXT,
-	recorded_at          TEXT NOT NULL,
-	expired_at           TEXT,
-	created_by           TEXT NOT NULL,
-	approved_by          TEXT NOT NULL DEFAULT '',
-	approved_at          TEXT,
-	last_reviewed_at     TEXT,
-	review_interval_days INTEGER NOT NULL DEFAULT 30,
-	supersedes_id        TEXT NOT NULL DEFAULT '',
-	stale_reason         TEXT NOT NULL DEFAULT ''
+	id                        TEXT PRIMARY KEY,
+	scope_key                 TEXT NOT NULL,
+	kind                      TEXT NOT NULL,
+	subject                   TEXT NOT NULL,
+	predicate                 TEXT NOT NULL,
+	value                     TEXT NOT NULL,
+	canonical_key             TEXT NOT NULL,
+	status                    TEXT NOT NULL,
+	valid_from                TEXT NOT NULL,
+	valid_to                  TEXT,
+	recorded_at               TEXT NOT NULL,
+	expired_at                TEXT,
+	created_by                TEXT NOT NULL,
+	approved_by               TEXT NOT NULL DEFAULT '',
+	approved_at               TEXT,
+	last_reviewed_at          TEXT,
+	review_interval_days      INTEGER NOT NULL DEFAULT 30,
+	supersedes_id             TEXT NOT NULL DEFAULT '',
+	stale_reason              TEXT NOT NULL DEFAULT '',
+	verified_file_hashes_json TEXT NOT NULL DEFAULT '',
+	verified_git_commit       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_memories_scope_status ON memories(scope_key, status);
 CREATE INDEX IF NOT EXISTS idx_memories_scope_key ON memories(scope_key, canonical_key);
@@ -67,6 +70,19 @@ CREATE TABLE IF NOT EXISTS memory_evidence (
 	FOREIGN KEY (evidence_id) REFERENCES evidence(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_memory_evidence_ev ON memory_evidence(evidence_id);
+
+CREATE TABLE IF NOT EXISTS memory_links (
+	from_id    TEXT NOT NULL,
+	to_id      TEXT NOT NULL,
+	scope_key  TEXT NOT NULL,
+	rel_type   TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (from_id, to_id, rel_type),
+	FOREIGN KEY (from_id) REFERENCES memories(id) ON DELETE CASCADE,
+	FOREIGN KEY (to_id) REFERENCES memories(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_memory_links_to ON memory_links(to_id, rel_type);
+CREATE INDEX IF NOT EXISTS idx_memory_links_scope ON memory_links(scope_key);
 
 CREATE TABLE IF NOT EXISTS rejected_values (
 	id               TEXT PRIMARY KEY,
@@ -109,17 +125,21 @@ CREATE TABLE IF NOT EXISTS retrieval_events (
 	id                 TEXT PRIMARY KEY,
 	ts                 TEXT NOT NULL,
 	scope_key          TEXT NOT NULL,
+	session_id         TEXT NOT NULL DEFAULT '',
 	query              TEXT NOT NULL,
 	candidate_ids_json TEXT NOT NULL,
 	injected_ids_json  TEXT NOT NULL,
 	dropped_count      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_retrieval_scope ON retrieval_events(scope_key, ts);
+CREATE INDEX IF NOT EXISTS idx_retrieval_scope_session ON retrieval_events(scope_key, session_id, ts);
+CREATE INDEX IF NOT EXISTS idx_retrieval_session ON retrieval_events(session_id, ts);
 
 CREATE TABLE IF NOT EXISTS export_copies (
 	id          TEXT PRIMARY KEY,
 	scope_key   TEXT NOT NULL,
 	target_path TEXT NOT NULL,
+	format      TEXT NOT NULL DEFAULT 'json',
 	exported_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_export_scope ON export_copies(scope_key);
@@ -132,7 +152,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 	predicate,
 	value,
 	evidence_body,
-	tokenize='unicode61'
+	tokenize='porter unicode61'
 );
 `
 
@@ -246,11 +266,12 @@ func (s *Store) migrateLegacyScope(legacyScope, canonicalScope string) error {
 		SELECT EXISTS(
 			SELECT 1 FROM memories WHERE scope_key = ?
 			UNION ALL SELECT 1 FROM evidence WHERE scope_key = ?
+			UNION ALL SELECT 1 FROM memory_links WHERE scope_key = ?
 			UNION ALL SELECT 1 FROM rejected_values WHERE scope_key = ?
 			UNION ALL SELECT 1 FROM retrieval_events WHERE scope_key = ?
 			UNION ALL SELECT 1 FROM export_copies WHERE scope_key = ?
 			UNION ALL SELECT 1 FROM memories_fts WHERE scope_key = ?
-		)`, legacyScope, legacyScope, legacyScope, legacyScope, legacyScope, legacyScope).Scan(&hasLegacy)
+		)`, legacyScope, legacyScope, legacyScope, legacyScope, legacyScope, legacyScope, legacyScope).Scan(&hasLegacy)
 	if err != nil {
 		rollbackConn(conn)
 		return fmt.Errorf("memory: check legacy scope: %w", err)
@@ -285,6 +306,7 @@ func (s *Store) migrateLegacyScope(legacyScope, canonicalScope string) error {
 	for _, stmt := range []string{
 		`UPDATE evidence SET scope_key = ? WHERE scope_key = ?`,
 		`UPDATE memories SET scope_key = ? WHERE scope_key = ?`,
+		`UPDATE memory_links SET scope_key = ? WHERE scope_key = ?`,
 		`UPDATE rejected_values SET scope_key = ? WHERE scope_key = ?`,
 		`UPDATE retrieval_events SET scope_key = ? WHERE scope_key = ?`,
 		`UPDATE export_copies SET scope_key = ? WHERE scope_key = ?`,
@@ -325,8 +347,14 @@ func (s *Store) System() *ScopedHandle {
 func (h *ScopedHandle) ScopeKey() string { return h.scopeKey }
 
 func (s *Store) migrate() error {
-	if _, err := s.db.Exec(schemaV1SQL); err != nil {
-		return fmt.Errorf("memory: apply schema: %w", err)
+	var hasMigrationsTable int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&hasMigrationsTable); err != nil {
+		return fmt.Errorf("memory: inspect schema: %w", err)
+	}
+	if hasMigrationsTable == 0 {
+		if _, err := s.db.Exec(schemaV1SQL); err != nil {
+			return fmt.Errorf("memory: apply schema: %w", err)
+		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -340,15 +368,24 @@ func (s *Store) migrate() error {
 	}
 	if maxVer == 1 {
 		// Upgrade existing v1 databases by adding periodic review tracking columns.
-		for _, stmt := range []string{
-			`ALTER TABLE memories ADD COLUMN last_reviewed_at TEXT`,
-			`ALTER TABLE memories ADD COLUMN review_interval_days INTEGER NOT NULL DEFAULT 30`,
-			`UPDATE memories SET last_reviewed_at = COALESCE(approved_at, recorded_at) WHERE status = 'verified' AND last_reviewed_at IS NULL`,
+		for _, col := range []struct{ table, name, def string }{
+			{"memories", "last_reviewed_at", "TEXT"},
+			{"memories", "review_interval_days", "INTEGER NOT NULL DEFAULT 30"},
 		} {
-			if _, err := tx.Exec(stmt); err != nil {
+			if err := addColumnIfMissingTx(tx, col.table, col.name, col.def); err != nil {
 				rollback()
 				return fmt.Errorf("memory: migrate v1->v2: %w", err)
 			}
+		}
+		if _, err := tx.Exec(`UPDATE memories SET last_reviewed_at = COALESCE(approved_at, recorded_at) WHERE status = 'verified' AND last_reviewed_at IS NULL`); err != nil {
+			rollback()
+			return fmt.Errorf("memory: migrate v1->v2: %w", err)
+		}
+	}
+	if maxVer == 1 || maxVer == 2 {
+		if err := migrateV2ToV3Tx(tx); err != nil {
+			rollback()
+			return fmt.Errorf("memory: migrate v2->v3: %w", err)
 		}
 	}
 	if maxVer < currentSchemaVersion {
@@ -362,6 +399,104 @@ func (s *Store) migrate() error {
 		}
 	}
 	return tx.Commit()
+}
+
+func migrateV2ToV3Tx(tx *sql.Tx) error {
+	for _, col := range []struct{ table, name, def string }{
+		{"evidence", "git_commit", "TEXT NOT NULL DEFAULT ''"},
+		{"memories", "verified_file_hashes_json", "TEXT NOT NULL DEFAULT ''"},
+		{"memories", "verified_git_commit", "TEXT NOT NULL DEFAULT ''"},
+		{"retrieval_events", "session_id", "TEXT NOT NULL DEFAULT ''"},
+		{"export_copies", "format", "TEXT NOT NULL DEFAULT 'json'"},
+	} {
+		if err := addColumnIfMissingTx(tx, col.table, col.name, col.def); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS memory_links (
+			from_id    TEXT NOT NULL,
+			to_id      TEXT NOT NULL,
+			scope_key  TEXT NOT NULL,
+			rel_type   TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (from_id, to_id, rel_type),
+			FOREIGN KEY (from_id) REFERENCES memories(id) ON DELETE CASCADE,
+			FOREIGN KEY (to_id) REFERENCES memories(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_links_to ON memory_links(to_id, rel_type)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_links_scope ON memory_links(scope_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_retrieval_scope_session ON retrieval_events(scope_key, session_id, ts)`,
+		`CREATE INDEX IF NOT EXISTS idx_retrieval_session ON retrieval_events(session_id, ts)`,
+		`DROP TABLE IF EXISTS memories_fts`,
+		`CREATE VIRTUAL TABLE memories_fts USING fts5(
+			memory_id UNINDEXED,
+			scope_key UNINDEXED,
+			kind UNINDEXED,
+			subject,
+			predicate,
+			value,
+			evidence_body,
+			tokenize='porter unicode61'
+		)`,
+		`INSERT INTO memories_fts(memory_id, scope_key, kind, subject, predicate, value, evidence_body)
+		 SELECT m.id,
+		        m.scope_key,
+		        m.kind,
+		        m.subject,
+		        m.predicate,
+		        m.value,
+		        COALESCE((
+		            SELECT group_concat(e.body, char(10))
+		            FROM evidence e
+		            JOIN memory_evidence me ON me.evidence_id = e.id
+		            WHERE me.memory_id = m.id
+		        ), '')
+		 FROM memories m
+		 WHERE m.status = 'verified'`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func columnExistsTx(tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func addColumnIfMissingTx(tx *sql.Tx, table, column, definition string) error {
+	exists, err := columnExistsTx(tx, table, column)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	_, err = tx.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition)
+	return err
 }
 
 // beginImmediate starts a write transaction using BEGIN IMMEDIATE so concurrent writers

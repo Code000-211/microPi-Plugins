@@ -2,10 +2,25 @@ package memory
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+)
+
+const (
+	// SecretGuardBlock rejects writes containing detected secrets or opt-in PII.
+	SecretGuardBlock = "block"
+	// SecretGuardRedact replaces detected secrets or opt-in PII with redaction placeholders.
+	SecretGuardRedact = "redact"
+	// SecretGuardOff disables secret and PII scanning on the write gateway.
+	SecretGuardOff = "off"
+
+	// DefaultAutoRecallMinScore is the default weighted BM25 floor for turn-start auto-recall.
+	DefaultAutoRecallMinScore = 5.0
+	// DefaultSimilarityThreshold is the default near-duplicate/paraphrased-tombstone score threshold.
+	DefaultSimilarityThreshold = 0.55
 )
 
 // Settings holds persistent memory configuration in ~/.micropi/agent/memory.json.
@@ -19,12 +34,22 @@ type Settings struct {
 	AutoRecallLimit int `json:"autoRecallLimit"`
 	// AutoRecallMaxChars caps the total characters injected on auto-recall.
 	AutoRecallMaxChars int `json:"autoRecallMaxChars"`
+	// AutoRecallMinScore sets the minimum weighted BM25 score required for turn-start auto-recall hits.
+	AutoRecallMinScore float64 `json:"autoRecallMinScore"`
 	// ReviewIntervalDays controls after how many days a verified memory becomes due for human re-review (0 disables periodic review).
 	ReviewIntervalDays int `json:"reviewIntervalDays"`
 	// IncludeSystemInRecall fans project recall out to include system-wide facts (ScopeSystem).
 	IncludeSystemInRecall bool `json:"includeSystemInRecall"`
 	// CheckFileStaleness checks stored evidence file hashes against the repo on recall.
 	CheckFileStaleness bool `json:"checkFileStaleness"`
+	// SecretGuard selects secret/PII handling on writes: "block", "redact", or "off".
+	SecretGuard string `json:"secretGuard"`
+	// SecretGuardPII enables opt-in PII patterns (emails, private IPs, SSH hostnames) in the secret guard.
+	SecretGuardPII bool `json:"secretGuardPII"`
+	// SecretGuardAllowlist lists secret-guard rule IDs exempt from enforcement.
+	SecretGuardAllowlist []string `json:"secretGuardAllowlist,omitempty"`
+	// SimilarityThreshold sets the dynamic overlap score threshold for near-duplicate and tombstone warnings.
+	SimilarityThreshold float64 `json:"similarityThreshold"`
 }
 
 // DefaultSettings returns the opt-in defaults (memory disabled until explicitly enabled).
@@ -34,9 +59,43 @@ func DefaultSettings() Settings {
 		AutoRecall:            true,
 		AutoRecallLimit:       5,
 		AutoRecallMaxChars:    2000,
+		AutoRecallMinScore:    DefaultAutoRecallMinScore,
 		ReviewIntervalDays:    DefaultReviewIntervalDays,
 		IncludeSystemInRecall: true,
 		CheckFileStaleness:    true,
+		SecretGuard:           SecretGuardBlock,
+		SecretGuardPII:        false,
+		SecretGuardAllowlist:  nil,
+		SimilarityThreshold:   DefaultSimilarityThreshold,
+	}
+}
+
+func normalizeSettings(s *Settings) {
+	defs := DefaultSettings()
+	if s.AutoRecallLimit <= 0 {
+		s.AutoRecallLimit = defs.AutoRecallLimit
+	}
+	if s.AutoRecallMaxChars <= 0 {
+		s.AutoRecallMaxChars = defs.AutoRecallMaxChars
+	}
+	if s.AutoRecallMinScore < 0 || math.IsNaN(s.AutoRecallMinScore) || math.IsInf(s.AutoRecallMinScore, 0) {
+		s.AutoRecallMinScore = 0
+	}
+	if s.ReviewIntervalDays < 0 {
+		s.ReviewIntervalDays = DefaultReviewIntervalDays
+	}
+	switch strings.ToLower(strings.TrimSpace(s.SecretGuard)) {
+	case SecretGuardBlock:
+		s.SecretGuard = SecretGuardBlock
+	case SecretGuardRedact:
+		s.SecretGuard = SecretGuardRedact
+	case SecretGuardOff:
+		s.SecretGuard = SecretGuardOff
+	default:
+		s.SecretGuard = SecretGuardBlock
+	}
+	if s.SimilarityThreshold <= 0 || s.SimilarityThreshold > 1 || math.IsNaN(s.SimilarityThreshold) {
+		s.SimilarityThreshold = DefaultSimilarityThreshold
 	}
 }
 
@@ -72,15 +131,7 @@ func LoadSettings() Settings {
 	if json.Unmarshal(data, &s) != nil {
 		return DefaultSettings()
 	}
-	if s.AutoRecallLimit <= 0 {
-		s.AutoRecallLimit = DefaultSettings().AutoRecallLimit
-	}
-	if s.AutoRecallMaxChars <= 0 {
-		s.AutoRecallMaxChars = DefaultSettings().AutoRecallMaxChars
-	}
-	if s.ReviewIntervalDays < 0 {
-		s.ReviewIntervalDays = DefaultReviewIntervalDays
-	}
+	normalizeSettings(&s)
 	return s
 }
 
@@ -100,15 +151,7 @@ func IsEnabled() bool {
 
 // SaveSettings atomically persists s to memory.json.
 func SaveSettings(s Settings) error {
-	if s.AutoRecallLimit <= 0 {
-		s.AutoRecallLimit = DefaultSettings().AutoRecallLimit
-	}
-	if s.AutoRecallMaxChars <= 0 {
-		s.AutoRecallMaxChars = DefaultSettings().AutoRecallMaxChars
-	}
-	if s.ReviewIntervalDays < 0 {
-		s.ReviewIntervalDays = DefaultReviewIntervalDays
-	}
+	normalizeSettings(&s)
 	path := SettingsPath()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -140,7 +183,11 @@ func SaveSettings(s Settings) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // SaveEnabled updates the enabled flag in memory.json while preserving other settings.
