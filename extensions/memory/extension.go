@@ -1522,6 +1522,10 @@ func Extension() *sdk.Extension {
 					return err
 				}
 				if err := targetH.Reject(bg, memory.ActorHuman, fields[1], reason); err != nil {
+					if msg, ok := formatSecretError("Reject", err); ok {
+						ctx.Notify(msg, "warning")
+						return nil
+					}
 					return err
 				}
 				st.updateStatus(ctx)
@@ -1539,6 +1543,10 @@ func Extension() *sdk.Extension {
 					return err
 				}
 				if err := targetH.Retract(bg, memory.ActorHuman, fields[1], reason); err != nil {
+					if msg, ok := formatSecretError("Retract", err); ok {
+						ctx.Notify(msg, "warning")
+						return nil
+					}
 					return err
 				}
 				st.updateStatus(ctx)
@@ -1556,6 +1564,10 @@ func Extension() *sdk.Extension {
 					return err
 				}
 				if err := targetH.ForgetMemory(bg, memory.ActorHuman, fields[1], reason); err != nil {
+					if msg, ok := formatSecretError("Forget", err); ok {
+						ctx.Notify(msg, "warning")
+						return nil
+					}
 					return err
 				}
 				st.updateStatus(ctx)
@@ -1856,6 +1868,10 @@ func Extension() *sdk.Extension {
 					return memory.ErrNotFound
 				}
 				if err := targetH.LiftTombstone(bg, memory.ActorHuman, tombstoneID, reason); err != nil {
+					if msg, ok := formatSecretError("Unblock", err); ok {
+						ctx.Notify(msg, "warning")
+						return nil
+					}
 					return err
 				}
 				st.updateStatus(ctx)

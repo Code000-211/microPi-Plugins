@@ -3,6 +3,7 @@ package memory
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -25,6 +26,20 @@ const (
 	DefaultAutoRecallMinScore = 0.0
 	// DefaultSimilarityThreshold is the default near-duplicate/paraphrased-tombstone score threshold.
 	DefaultSimilarityThreshold = 0.55
+
+	// Schema-aligned bounds shared with extensions/memory/settings.schema.json.
+	minAutoRecallLimit     = 1
+	maxAutoRecallLimit     = 50
+	minAutoRecallMaxChars  = 200
+	maxAutoRecallMaxChars  = 32000
+	minAutoRecallMinScore  = 0.0
+	maxAutoRecallMinScore  = 100.0
+	minReviewIntervalDays  = 0
+	maxReviewIntervalDays  = 3650
+	minSimilarityThreshold = 0.1
+	maxSimilarityThreshold = 1.0
+
+	maxSettingsBytes = 1 << 20 // 1 MiB
 )
 
 // Settings holds persistent memory configuration in ~/.micropi/agent/memory.json.
@@ -78,15 +93,25 @@ func normalizeSettings(s *Settings) {
 	defs := DefaultSettings()
 	if s.AutoRecallLimit <= 0 {
 		s.AutoRecallLimit = defs.AutoRecallLimit
+	} else if s.AutoRecallLimit > maxAutoRecallLimit {
+		s.AutoRecallLimit = maxAutoRecallLimit
 	}
 	if s.AutoRecallMaxChars <= 0 {
 		s.AutoRecallMaxChars = defs.AutoRecallMaxChars
+	} else if s.AutoRecallMaxChars < minAutoRecallMaxChars {
+		s.AutoRecallMaxChars = minAutoRecallMaxChars
+	} else if s.AutoRecallMaxChars > maxAutoRecallMaxChars {
+		s.AutoRecallMaxChars = maxAutoRecallMaxChars
 	}
-	if s.AutoRecallMinScore < 0 || math.IsNaN(s.AutoRecallMinScore) || math.IsInf(s.AutoRecallMinScore, 0) {
-		s.AutoRecallMinScore = 0
+	if s.AutoRecallMinScore < minAutoRecallMinScore || math.IsNaN(s.AutoRecallMinScore) || math.IsInf(s.AutoRecallMinScore, 0) {
+		s.AutoRecallMinScore = minAutoRecallMinScore
+	} else if s.AutoRecallMinScore > maxAutoRecallMinScore {
+		s.AutoRecallMinScore = maxAutoRecallMinScore
 	}
-	if s.ReviewIntervalDays < 0 {
+	if s.ReviewIntervalDays < minReviewIntervalDays {
 		s.ReviewIntervalDays = DefaultReviewIntervalDays
+	} else if s.ReviewIntervalDays > maxReviewIntervalDays {
+		s.ReviewIntervalDays = maxReviewIntervalDays
 	}
 	switch strings.ToLower(strings.TrimSpace(s.SecretGuard)) {
 	case SecretGuardBlock:
@@ -98,8 +123,10 @@ func normalizeSettings(s *Settings) {
 	default:
 		s.SecretGuard = SecretGuardBlock
 	}
-	if s.SimilarityThreshold <= 0 || s.SimilarityThreshold > 1 || math.IsNaN(s.SimilarityThreshold) {
+	if s.SimilarityThreshold <= 0 || s.SimilarityThreshold > maxSimilarityThreshold || math.IsNaN(s.SimilarityThreshold) || math.IsInf(s.SimilarityThreshold, 0) {
 		s.SimilarityThreshold = DefaultSimilarityThreshold
+	} else if s.SimilarityThreshold < minSimilarityThreshold {
+		s.SimilarityThreshold = minSimilarityThreshold
 	}
 }
 
@@ -119,10 +146,44 @@ func SettingsPath() string {
 	return ResolvePaths().SettingsPath
 }
 
-// LoadSettings reads memory.json over DefaultSettings. A missing or invalid file returns defaults.
+func readRegularSettingsFile(path string, maxBytes int64) ([]byte, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("settings file %q must not be a symlink", path)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("settings file %q must be a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("settings file %q changed or is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("settings file %q exceeds size limit (%d bytes)", path, maxBytes)
+	}
+	return data, nil
+}
+
+// LoadSettings reads memory.json over DefaultSettings. A missing, non-regular,
+// symlinked, oversized, or invalid file returns defaults.
 func LoadSettings() Settings {
 	s := DefaultSettings()
-	data, err := os.ReadFile(SettingsPath())
+	data, err := readRegularSettingsFile(SettingsPath(), maxSettingsBytes)
 	if err != nil {
 		return s
 	}
@@ -147,10 +208,23 @@ func IsEnabled() bool {
 	return LoadSettings().Enabled
 }
 
-// SaveSettings atomically persists s to memory.json.
+// SaveSettings atomically persists s to memory.json, refusing symlinks or non-regular targets.
 func SaveSettings(s Settings) error {
 	normalizeSettings(&s)
 	path := SettingsPath()
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("settings file %q must not be a symlink", path)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("settings file %q is a directory", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("settings file %q must be a regular file", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -174,6 +248,10 @@ func SaveSettings(s Settings) error {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		cleanup()
 		return err
 	}
@@ -266,26 +344,26 @@ func ApplySettingValue(s *Settings, key, rawVal string) error {
 		s.AutoRecall = b
 	case "autoRecallLimit":
 		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			return fmt.Errorf("%s must be a positive integer, got %q", key, rawVal)
+		if err != nil || n < minAutoRecallLimit || n > maxAutoRecallLimit {
+			return fmt.Errorf("%s must be an integer in [%d, %d], got %q", key, minAutoRecallLimit, maxAutoRecallLimit, rawVal)
 		}
 		s.AutoRecallLimit = n
 	case "autoRecallMaxChars":
 		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			return fmt.Errorf("%s must be a positive integer, got %q", key, rawVal)
+		if err != nil || n < minAutoRecallMaxChars || n > maxAutoRecallMaxChars {
+			return fmt.Errorf("%s must be an integer in [%d, %d], got %q", key, minAutoRecallMaxChars, maxAutoRecallMaxChars, rawVal)
 		}
 		s.AutoRecallMaxChars = n
 	case "autoRecallMinScore":
 		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
-			return fmt.Errorf("%s must be a finite number >= 0, got %q", key, rawVal)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < minAutoRecallMinScore || f > maxAutoRecallMinScore {
+			return fmt.Errorf("%s must be a finite number in [%g, %g], got %q", key, minAutoRecallMinScore, maxAutoRecallMinScore, rawVal)
 		}
 		s.AutoRecallMinScore = f
 	case "reviewIntervalDays":
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return fmt.Errorf("%s must be an integer >= 0, got %q", key, rawVal)
+		if err != nil || n < minReviewIntervalDays || n > maxReviewIntervalDays {
+			return fmt.Errorf("%s must be an integer in [%d, %d], got %q", key, minReviewIntervalDays, maxReviewIntervalDays, rawVal)
 		}
 		s.ReviewIntervalDays = n
 	case "includeSystemInRecall":
@@ -340,8 +418,8 @@ func ApplySettingValue(s *Settings, key, rawVal string) error {
 		}
 	case "similarityThreshold":
 		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 1 {
-			return fmt.Errorf("%s must be a number in (0, 1], got %q", key, rawVal)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < minSimilarityThreshold || f > maxSimilarityThreshold {
+			return fmt.Errorf("%s must be a number in [%g, %g], got %q", key, minSimilarityThreshold, maxSimilarityThreshold, rawVal)
 		}
 		s.SimilarityThreshold = f
 	default:

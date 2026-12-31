@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/version"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +16,11 @@ import (
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
-const installCLIBuildTimeout = 60 * time.Second
+const (
+	installCLIBuildTimeout = 60 * time.Second
+	goVersionProbeTimeout  = 5 * time.Second
+	minGoVersion           = "go1.26"
+)
 
 func expandTilde(path string) string {
 	path = strings.TrimSpace(path)
@@ -119,11 +124,58 @@ func resolveMemoryPluginSourceDir(ctx sdk.Context, override string) (string, err
 	return "", fmt.Errorf("could not locate memory plugin source (checked extension settings and %s); pass --src <path>", fallback)
 }
 
+func goInstallRemedy() string {
+	if runtime.GOOS == "android" {
+		return "run 'pkg install golang'"
+	}
+	return "run 'upi setup go'"
+}
+
+func probeGoVersion(binPath, goRoot string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), goVersionProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "env", "GOVERSION")
+	overrides := map[string]string{"GOTOOLCHAIN": "local"}
+	if goRoot != "" {
+		overrides["GOROOT"] = goRoot
+		cmd.Env = withEnvOverride(os.Environ(), overrides)
+	} else {
+		// Drop inherited GOROOT so a PATH go reports its own installation version.
+		filtered := make([]string, 0, len(os.Environ()))
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "GOROOT=") {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		cmd.Env = withEnvOverride(filtered, overrides)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func goVersionMeetsFloor(v string) bool {
+	if v == "" || !version.IsValid(v) {
+		return false
+	}
+	return version.Compare(v, minGoVersion) >= 0
+}
+
 func resolveGoBinary(configRoot string) (cmdPath, goRoot string, err error) {
+	var oldPathBin, oldPathVer string
 	if p, lookErr := exec.LookPath("go"); lookErr == nil && p != "" {
-		return p, "", nil
+		v := probeGoVersion(p, "")
+		if goVersionMeetsFloor(v) {
+			return p, "", nil
+		}
+		oldPathBin = p
+		oldPathVer = v
 	}
 
+	var oldManagedBin, oldManagedVer string
 	if strings.TrimSpace(configRoot) != "" {
 		managedRoot := filepath.Join(filepath.Clean(expandTilde(configRoot)), "toolchains", "go")
 		goName := "go"
@@ -132,11 +184,31 @@ func resolveGoBinary(configRoot string) (cmdPath, goRoot string, err error) {
 		}
 		managedBin := filepath.Join(managedRoot, "bin", goName)
 		if info, statErr := os.Stat(managedBin); statErr == nil && !info.IsDir() {
-			return managedBin, managedRoot, nil
+			v := probeGoVersion(managedBin, managedRoot)
+			if goVersionMeetsFloor(v) {
+				return managedBin, managedRoot, nil
+			}
+			oldManagedBin = managedBin
+			oldManagedVer = v
 		}
 	}
 
-	return "", "", fmt.Errorf("go toolchain not found; run 'upi setup go' or install Go 1.26+")
+	remedy := goInstallRemedy()
+	if oldPathBin != "" {
+		ver := oldPathVer
+		if ver == "" {
+			ver = "unknown version"
+		}
+		return "", "", fmt.Errorf("go toolchain %s at %s is older than Go 1.26; %s or install Go 1.26+", ver, oldPathBin, remedy)
+	}
+	if oldManagedBin != "" {
+		ver := oldManagedVer
+		if ver == "" {
+			ver = "unknown version"
+		}
+		return "", "", fmt.Errorf("managed go toolchain %s at %s is older than Go 1.26; %s or install Go 1.26+", ver, oldManagedBin, remedy)
+	}
+	return "", "", fmt.Errorf("go toolchain not found; %s or install Go 1.26+", remedy)
 }
 
 func isDirOnPATH(targetDir, pathEnv string) bool {

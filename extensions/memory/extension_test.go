@@ -1145,11 +1145,22 @@ func TestInstallAndUninstallCLI(t *testing.T) {
 		t.Fatalf("expected no leftover temp files in %s, got %v err=%v", binDir, entries, err)
 	}
 
-	// Managed Go fallback and missing-Go error.
+	// Managed Go fallback, Go 1.26 floor enforcement, and missing-Go error.
 	origPath := os.Getenv("PATH")
-	t.Setenv("PATH", t.TempDir())
+	oldPathDir := t.TempDir()
+	t.Setenv("PATH", oldPathDir)
 	if _, _, err := resolveGoBinary(filepath.Join(home, "empty")); err == nil || !strings.Contains(err.Error(), "upi setup go") {
 		t.Fatalf("expected 'upi setup go' error when Go missing, got %v", err)
+	}
+	// Old Go (< 1.26) on PATH without managed Go must be rejected with floor remedy.
+	if runtime.GOOS != "windows" {
+		oldGo := filepath.Join(oldPathDir, "go")
+		if err := os.WriteFile(oldGo, []byte("#!/bin/sh\necho go1.22.5\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := resolveGoBinary(filepath.Join(home, "empty")); err == nil || !strings.Contains(err.Error(), "older than Go 1.26") || !strings.Contains(err.Error(), "upi setup go") {
+			t.Fatalf("expected Go 1.26 floor error for old PATH go, got %v", err)
+		}
 	}
 	managedGo := filepath.Join(home, "toolchains", "go", "bin", "go")
 	if runtime.GOOS == "windows" {
@@ -1158,12 +1169,14 @@ func TestInstallAndUninstallCLI(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(managedGo), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(managedGo, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	gotGo, gotRoot, err := resolveGoBinary(home)
-	if err != nil || gotGo != managedGo || gotRoot != filepath.Join(home, "toolchains", "go") {
-		t.Fatalf("managed resolveGoBinary got (%q, %q, %v)", gotGo, gotRoot, err)
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(managedGo, []byte("#!/bin/sh\necho go1.26.1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gotGo, gotRoot, err := resolveGoBinary(home)
+		if err != nil || gotGo != managedGo || gotRoot != filepath.Join(home, "toolchains", "go") {
+			t.Fatalf("managed resolveGoBinary (overriding old PATH go) got (%q, %q, %v)", gotGo, gotRoot, err)
+		}
 	}
 	t.Setenv("PATH", origPath)
 
@@ -1234,5 +1247,92 @@ func TestInstallAndUninstallCLI(t *testing.T) {
 	notes, err = h.runCommand("uninstall-cli --dir ./cwd-bin")
 	if err != nil || len(notes) != 1 || !strings.Contains(notes[0].Message, "Removed upi-memory") {
 		t.Fatalf("/memory uninstall-cli relative --dir got notes=%v err=%v", notes, err)
+	}
+}
+
+func TestMemoryCommandReasonSecretGuardFormatting(t *testing.T) {
+	_, cwd := setupIsolatedMemoryEnv(t)
+	h := startTestHost(t, cwd, nil)
+	if _, err := h.runCommand("enable"); err != nil {
+		t.Fatal(err)
+	}
+
+	st, _, _, err := memory.OpenResolved()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	ph, err := st.ForCWD(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bg := context.Background()
+
+	// Candidate for reject test.
+	cand, err := ph.Propose(bg, memory.ProposalInput{
+		Kind:         memory.KindFact,
+		Subject:      "svc",
+		Predicate:    "port",
+		Value:        "8080",
+		SourceKind:   memory.SourceManual,
+		EvidenceBody: "port 8080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verified memory for retract/forget tests.
+	ver, err := ph.AddHuman(bg, memory.ProposalInput{
+		Kind:         memory.KindFact,
+		Subject:      "svc",
+		Predicate:    "host",
+		Value:        "localhost",
+		SourceKind:   memory.SourceManual,
+		EvidenceBody: "localhost",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Tombstone for unblock test.
+	cand2, err := ph.Propose(bg, memory.ProposalInput{
+		Kind:         memory.KindFact,
+		Subject:      "svc",
+		Predicate:    "mode",
+		Value:        "legacy",
+		SourceKind:   memory.SourceManual,
+		EvidenceBody: "legacy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ph.Reject(bg, memory.ActorHuman, cand2.Memory.ID, "obsolete"); err != nil {
+		t.Fatal(err)
+	}
+	tombs, err := ph.Tombstones(bg)
+	if err != nil || len(tombs) == 0 {
+		t.Fatalf("expected tombstone, got len=%d err=%v", len(tombs), err)
+	}
+
+	secret := "ghp_" + strings.Repeat("A", 36)
+	cases := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{"reject", "reject " + cand.Memory.ID + " leaked " + secret, "Reject blocked"},
+		{"retract", "retract " + ver.Memory.ID + " leaked " + secret, "Retract blocked"},
+		{"forget", "forget " + ver.Memory.ID + " leaked " + secret, "Forget blocked"},
+		{"unblock", "unblock " + tombs[0].ID + " leaked " + secret, "Unblock blocked"},
+	}
+	for _, tc := range cases {
+		notes, err := h.runCommand(tc.cmd)
+		if err != nil {
+			t.Fatalf("%s returned error instead of formatted warning: %v", tc.name, err)
+		}
+		if len(notes) == 0 || notes[0].Level != "warning" || !strings.Contains(notes[0].Message, tc.want) {
+			t.Fatalf("%s notes = %+v, want warning containing %q", tc.name, notes, tc.want)
+		}
+		if strings.Contains(notes[0].Message, secret) {
+			t.Fatalf("%s leaked secret text in notification: %q", tc.name, notes[0].Message)
+		}
 	}
 }

@@ -636,7 +636,11 @@ func TestExportExportsImport(t *testing.T) {
 
 	outDir := t.TempDir()
 	mdPath := filepath.Join(outDir, "memory.md")
-	jsonPath := filepath.Join(outDir, "memory.json")
+	jsonPath := filepath.Join(outDir, "memory-export.json")
+
+	// Reserved target filenames such as memory.json must be rejected.
+	code, env, _ = e.execJSON("export", "--format", "json", "--once", filepath.Join(outDir, "memory.json"), "--json")
+	mustErrCode(t, code, env, "invalid_input", "reserved export filename memory.json")
 
 	// Persistent Markdown export (format inferred from .md).
 	code, env, _ = e.execJSON("export", "--scope", "project", mdPath, "--json")

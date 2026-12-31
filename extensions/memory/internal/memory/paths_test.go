@@ -463,14 +463,20 @@ func TestConfigHelpersValidation(t *testing.T) {
 		{"enabled", "maybe"},
 		{"autoRecallLimit", "0"},
 		{"autoRecallLimit", "-1"},
+		{"autoRecallLimit", "51"},
 		{"autoRecallLimit", "abc"},
 		{"autoRecallMaxChars", "0"},
+		{"autoRecallMaxChars", "199"},
+		{"autoRecallMaxChars", "32001"},
 		{"autoRecallMinScore", "-0.1"},
+		{"autoRecallMinScore", "100.1"},
 		{"autoRecallMinScore", "NaN"},
 		{"autoRecallMinScore", "Inf"},
 		{"reviewIntervalDays", "-1"},
+		{"reviewIntervalDays", "3651"},
 		{"secretGuard", "ignore"},
 		{"similarityThreshold", "0"},
+		{"similarityThreshold", "0.05"},
 		{"similarityThreshold", "-0.5"},
 		{"similarityThreshold", "1.01"},
 		{"similarityThreshold", "NaN"},
@@ -505,7 +511,7 @@ func TestConfigHelpersValidation(t *testing.T) {
 		t.Errorf("expected error resetting unknown key")
 	}
 
-	// Guard: every key in settings.schema.json matches ConfigKeys() and DefaultSettings().
+	// Guard: every key and default in settings.schema.json matches ConfigKeys() and DefaultSettings().
 	schemaRaw, err := os.ReadFile(filepath.Join("..", "..", "settings.schema.json"))
 	if err != nil {
 		t.Fatalf("read settings.schema.json: %v", err)
@@ -523,14 +529,88 @@ func TestConfigHelpersValidation(t *testing.T) {
 	if err := json.Unmarshal(schemaRaw, &schema); err != nil {
 		t.Fatalf("unmarshal settings.schema.json: %v", err)
 	}
-	if schema.Version != 1 || schema.Title != "memory" || schema.File != "memory.json" {
+	if schema.Version != 1 || schema.Title != "Memory" || schema.File != "memory.json" {
 		t.Fatalf("unexpected schema header: %+v", schema)
 	}
 	gotKeys := make([]string, 0, len(schema.Settings))
+	defs := DefaultSettings()
 	for _, f := range schema.Settings {
 		gotKeys = append(gotKeys, f.Key)
+		if f.Key == "autoRecallMinScore" {
+			if n, ok := f.Default.(float64); !ok || n != defs.AutoRecallMinScore {
+				t.Fatalf("schema autoRecallMinScore default = %v, want %v", f.Default, defs.AutoRecallMinScore)
+			}
+		}
 	}
 	if !reflect.DeepEqual(gotKeys, keys) {
 		t.Fatalf("schema keys = %v, want %v", gotKeys, keys)
+	}
+}
+
+func TestSettingsClampingAndHardening(t *testing.T) {
+	clearPathEnv(t)
+	home := t.TempDir()
+	t.Setenv("MICROPI_HOME", home)
+	settingsPath := SettingsPath()
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Out-of-range values on disk clamp to schema bounds on LoadSettings.
+	raw := `{
+		"enabled": true,
+		"autoRecallLimit": 999,
+		"autoRecallMaxChars": 50,
+		"autoRecallMinScore": 250,
+		"reviewIntervalDays": 9999,
+		"similarityThreshold": 0.02
+	}`
+	if err := os.WriteFile(settingsPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := LoadSettings()
+	if !got.Enabled || got.AutoRecallLimit != 50 || got.AutoRecallMaxChars != 200 ||
+		got.AutoRecallMinScore != 100 || got.ReviewIntervalDays != 3650 || got.SimilarityThreshold != 0.1 {
+		t.Fatalf("clamped LoadSettings = %+v", got)
+	}
+
+	// Upper clamping for autoRecallMaxChars and reset-to-default for SimilarityThreshold > 1.
+	rawHigh := `{"autoRecallMaxChars": 999999, "similarityThreshold": 5.0}`
+	if err := os.WriteFile(settingsPath, []byte(rawHigh), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotHigh := LoadSettings()
+	if gotHigh.AutoRecallMaxChars != 32000 || gotHigh.SimilarityThreshold != DefaultSimilarityThreshold {
+		t.Fatalf("upper-clamped LoadSettings = %+v", gotHigh)
+	}
+
+	// Oversized file (> 1 MiB) falls back to defaults.
+	big := make([]byte, maxSettingsBytes+16)
+	for i := range big {
+		big[i] = ' '
+	}
+	if err := os.WriteFile(settingsPath, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ov := LoadSettings(); !reflect.DeepEqual(ov, DefaultSettings()) {
+		t.Fatalf("oversized LoadSettings = %+v, want defaults", ov)
+	}
+
+	// Symlink target must be ignored on LoadSettings (defaults) and rejected on SaveSettings.
+	if err := os.Remove(settingsPath); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"enabled": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, settingsPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if symLoaded := LoadSettings(); symLoaded.Enabled {
+		t.Fatalf("LoadSettings followed symlink: %+v", symLoaded)
+	}
+	if err := SaveSettings(DefaultSettings()); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("SaveSettings on symlink = %v, want symlink error", err)
 	}
 }
