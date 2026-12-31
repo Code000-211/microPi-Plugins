@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -58,6 +58,76 @@ func (h *ScopedHandle) writeMemory(ctx context.Context, actor Actor, in Proposal
 		return ProposalResult{}, ErrUnauthorizedActor
 	}
 
+	// Secret & PII guard runs synchronously before opening any SQLite transaction so
+	// blocked credentials never reach evidence, memories, or append-only mutation_audit.
+	settings := LoadSettings()
+	guardFields := map[string]string{
+		"subject":       in.Subject,
+		"predicate":     in.Predicate,
+		"value":         in.Value,
+		"evidence_body": in.EvidenceBody,
+		"git_commit":    in.GitCommit,
+		"session_id":    in.SessionID,
+		"entry_id":      in.EntryID,
+	}
+	for i, p := range in.FilePaths {
+		if p != "" {
+			guardFields[fmt.Sprintf("file_path[%d]", i)] = p
+		}
+	}
+	hashKeys := make([]string, 0, len(in.FileHashes))
+	for k := range in.FileHashes {
+		hashKeys = append(hashKeys, k)
+	}
+	sort.Strings(hashKeys)
+	for i, k := range hashKeys {
+		if k != "" {
+			guardFields[fmt.Sprintf("file_hash_key[%d]", i)] = k
+		}
+		if v := in.FileHashes[k]; v != "" {
+			guardFields[fmt.Sprintf("file_hash_val[%d]", i)] = v
+		}
+	}
+	sanitized, ruleIDs, matchFields, secretBlocked := ApplySecretGuard(
+		guardFields, settings.SecretGuard, settings.SecretGuardPII, settings.SecretGuardAllowlist,
+	)
+	if secretBlocked {
+		return ProposalResult{}, &SecretDetectedError{RuleIDs: ruleIDs, Fields: matchFields}
+	}
+	if sanitized != nil {
+		in.Subject = sanitized["subject"]
+		in.Predicate = sanitized["predicate"]
+		in.Value = sanitized["value"]
+		in.EvidenceBody = sanitized["evidence_body"]
+		in.GitCommit = sanitized["git_commit"]
+		in.SessionID = sanitized["session_id"]
+		in.EntryID = sanitized["entry_id"]
+		if len(in.FilePaths) > 0 {
+			pathsCopy := make([]string, len(in.FilePaths))
+			copy(pathsCopy, in.FilePaths)
+			for i, p := range pathsCopy {
+				if p != "" {
+					pathsCopy[i] = sanitized[fmt.Sprintf("file_path[%d]", i)]
+				}
+			}
+			in.FilePaths = pathsCopy
+		}
+		if len(hashKeys) > 0 {
+			matched := make(map[string]bool, len(matchFields))
+			for _, f := range matchFields {
+				matched[f] = true
+			}
+			hashesCopy := make(map[string]string, len(in.FileHashes))
+			for i, k := range hashKeys {
+				if k != "" && matched[fmt.Sprintf("file_hash_key[%d]", i)] {
+					continue
+				}
+				hashesCopy[k] = in.FileHashes[k]
+			}
+			in.FileHashes = hashesCopy
+		}
+	}
+
 	now := h.store.now()
 	validFrom := in.ValidFrom.UTC()
 	if validFrom.IsZero() {
@@ -101,13 +171,14 @@ func (h *ScopedHandle) writeMemory(ctx context.Context, actor Actor, in Proposal
 		EntryID:    in.EntryID,
 		FilePaths:  in.FilePaths,
 		FileHashes: in.FileHashes,
+		GitCommit:  strings.TrimSpace(in.GitCommit),
 		CreatedAt:  now,
 	}
 	if _, err := conn.ExecContext(ctx, `
-		INSERT INTO evidence(id, scope_key, source_kind, body, session_id, entry_id, file_paths_json, file_hashes_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO evidence(id, scope_key, source_kind, body, session_id, entry_id, file_paths_json, file_hashes_json, git_commit, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ev.ID, ev.ScopeKey, string(ev.SourceKind), ev.Body, ev.SessionID, ev.EntryID,
-		string(pathsJSON), string(hashesJSON), formatTime(ev.CreatedAt),
+		string(pathsJSON), string(hashesJSON), ev.GitCommit, formatTime(ev.CreatedAt),
 	); err != nil {
 		rollbackConn(conn)
 		return ProposalResult{}, fmt.Errorf("memory: insert evidence: %w", err)
@@ -182,6 +253,30 @@ func (h *ScopedHandle) writeMemory(ctx context.Context, actor Actor, in Proposal
 		return ProposalResult{}, fmt.Errorf("memory: link evidence: %w", err)
 	}
 
+	// 5b. Attach optional typed links (inert while candidate until human approval).
+	for _, li := range in.Links {
+		if _, err := insertLinkConn(ctx, conn, mem, li.RelType, li.TargetID, now); err != nil {
+			rollbackConn(conn)
+			return ProposalResult{}, err
+		}
+	}
+
+	// 5c. Compute dynamic near-duplicate and paraphrased-tombstone warnings for proposals.
+	var (
+		similarVerified   []SimilarMatch
+		similarTombstones []SimilarMatch
+	)
+	if initialStatus == StatusCandidate {
+		similarVerified, similarTombstones, err = findSimilarAtConn(
+			ctx, conn, h.scopeKey, in.Subject, in.Predicate, in.Value,
+			mem.ID, settings.IncludeSystemInRecall, settings.SimilarityThreshold, now,
+		)
+		if err != nil {
+			rollbackConn(conn)
+			return ProposalResult{}, err
+		}
+	}
+
 	// 6. If human-verified and superseding an earlier memory, retire the predecessor atomically.
 	if initialStatus == StatusVerified {
 		if in.SupersedesID != "" {
@@ -209,7 +304,19 @@ func (h *ScopedHandle) writeMemory(ctx context.Context, actor Actor, in Proposal
 	if err := commitConn(ctx, conn); err != nil {
 		return ProposalResult{}, err
 	}
-	return ProposalResult{Memory: mem, Evidence: ev, ConflictIDs: conflictIDs}, nil
+	res := ProposalResult{
+		Memory:            mem,
+		Evidence:          ev,
+		ConflictIDs:       conflictIDs,
+		SimilarVerified:   similarVerified,
+		SimilarTombstones: similarTombstones,
+	}
+	if initialStatus == StatusVerified {
+		if err := h.syncExportedCopies(ctx); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
 }
 
 // Approve transitions a candidate memory to StatusVerified. Only ActorHuman is permitted.
@@ -295,6 +402,9 @@ func (h *ScopedHandle) Approve(ctx context.Context, actor Actor, memoryID, super
 	if err := commitConn(ctx, conn); err != nil {
 		return Memory{}, err
 	}
+	if err := h.syncExportedCopies(ctx); err != nil {
+		return mem, err
+	}
 	return mem, nil
 }
 
@@ -316,7 +426,29 @@ func (h *ScopedHandle) Retract(ctx context.Context, actor Actor, memoryID, reaso
 	return h.rejectOrRetract(ctx, actor, memoryID, StatusRetracted, "retract", reason)
 }
 
+func guardAuditReason(reason string) (string, error) {
+	if strings.TrimSpace(reason) == "" {
+		return reason, nil
+	}
+	settings := LoadSettings()
+	sanitized, ruleIDs, matchFields, blocked := ApplySecretGuard(
+		map[string]string{"reason": reason},
+		settings.SecretGuard, settings.SecretGuardPII, settings.SecretGuardAllowlist,
+	)
+	if blocked {
+		return "", &SecretDetectedError{RuleIDs: ruleIDs, Fields: matchFields}
+	}
+	if sanitized != nil {
+		return sanitized["reason"], nil
+	}
+	return reason, nil
+}
+
 func (h *ScopedHandle) rejectOrRetract(ctx context.Context, actor Actor, memoryID string, newStatus Status, action, reason string) error {
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
+	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
 	if err != nil {
@@ -360,6 +492,17 @@ func (h *ScopedHandle) rejectOrRetract(ctx context.Context, actor Actor, memoryI
 		return fmt.Errorf("memory: insert tombstone: %w", err)
 	}
 
+	if newStatus == StatusRetracted {
+		if _, err := cascadeDependsOnStaleConn(ctx, conn, mem, "retracted", now); err != nil {
+			rollbackConn(conn)
+			return err
+		}
+		if _, err := taintDownstreamConn(ctx, conn, mem, now); err != nil {
+			rollbackConn(conn)
+			return err
+		}
+	}
+
 	mem.Status = newStatus
 	mem.ExpiredAt = &now
 	if newStatus == StatusRetracted {
@@ -386,6 +529,17 @@ func (h *ScopedHandle) FlagStale(ctx context.Context, actor Actor, memoryID, rea
 	}
 	if ContainsSelfScaffolding(reason) {
 		return ErrSelfCapture
+	}
+	settings := LoadSettings()
+	sanitized, ruleIDs, matchFields, secretBlocked := ApplySecretGuard(
+		map[string]string{"reason": reason},
+		settings.SecretGuard, settings.SecretGuardPII, settings.SecretGuardAllowlist,
+	)
+	if secretBlocked {
+		return &SecretDetectedError{RuleIDs: ruleIDs, Fields: matchFields}
+	}
+	if sanitized != nil {
+		reason = sanitized["reason"]
 	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
@@ -442,6 +596,10 @@ func (h *ScopedHandle) ForgetMemory(ctx context.Context, actor Actor, memoryID, 
 	if actor != ActorHuman {
 		return ErrUnauthorizedActor
 	}
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
+	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
 	if err != nil {
@@ -488,6 +646,10 @@ func (h *ScopedHandle) ForgetMemory(ctx context.Context, actor Actor, memoryID, 
 func (h *ScopedHandle) ForgetEvidence(ctx context.Context, actor Actor, evidenceID, reason string) error {
 	if actor != ActorHuman {
 		return ErrUnauthorizedActor
+	}
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
 	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
@@ -671,7 +833,8 @@ func (h *ScopedHandle) RebuildIndex(ctx context.Context) error {
 	rows, err := conn.QueryContext(ctx, `
 		SELECT id, scope_key, kind, subject, predicate, value, canonical_key, status,
 		       valid_from, valid_to, recorded_at, expired_at, created_by, approved_by,
-		       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason
+		       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason,
+		       verified_file_hashes_json, verified_git_commit
 		FROM memories
 		WHERE scope_key = ? AND status = ?`,
 		h.scopeKey, string(StatusVerified),
@@ -714,45 +877,26 @@ func (h *ScopedHandle) RebuildIndex(ctx context.Context) error {
 // ExportScope writes all verified memories for this scope to targetPath and registers the
 // path so subsequent deletions or retractions propagate to the exported copy.
 func (h *ScopedHandle) ExportScope(ctx context.Context, targetPath string) error {
-	absPath, err := filepath.Abs(targetPath)
-	if err != nil {
-		return err
-	}
-	now := h.store.now()
-	conn, err := h.store.beginImmediate(ctx)
-	if err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `DELETE FROM export_copies WHERE scope_key = ? AND target_path = ?`, h.scopeKey, absPath); err != nil {
-		rollbackConn(conn)
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `
-		INSERT INTO export_copies(id, scope_key, target_path, exported_at) VALUES (?, ?, ?, ?)`,
-		"exp_"+uuid.NewString()[:12], h.scopeKey, absPath, formatTime(now),
-	); err != nil {
-		rollbackConn(conn)
-		return err
-	}
-	if err := commitConn(ctx, conn); err != nil {
-		return err
-	}
-	return h.writeExportFile(ctx, absPath)
+	return h.ExportScopeWithFormat(ctx, targetPath, ExportFormatJSON, false)
 }
 
 func (h *ScopedHandle) syncExportedCopies(ctx context.Context) error {
-	rows, err := h.store.db.QueryContext(ctx, `SELECT target_path FROM export_copies WHERE scope_key = ?`, h.scopeKey)
+	rows, err := h.store.db.QueryContext(ctx, `SELECT target_path, format FROM export_copies WHERE scope_key = ?`, h.scopeKey)
 	if err != nil {
 		return err
 	}
-	var paths []string
+	type copySpec struct {
+		path   string
+		format ExportFormat
+	}
+	var copies []copySpec
 	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
+		var p, f string
+		if err := rows.Scan(&p, &f); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		paths = append(paths, p)
+		copies = append(copies, copySpec{path: p, format: ExportFormat(f)})
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -760,49 +904,12 @@ func (h *ScopedHandle) syncExportedCopies(ctx context.Context) error {
 	}
 	_ = rows.Close()
 	var errs []error
-	for _, p := range paths {
-		if err := h.writeExportFile(ctx, p); err != nil {
+	for _, c := range copies {
+		if err := writeExportFileForFormat(ctx, h, c.path, c.format); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func (h *ScopedHandle) writeExportFile(ctx context.Context, absPath string) error {
-	mems, err := h.List(ctx, StatusVerified)
-	if err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(mems, "", "  ")
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".memory-export-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	cleanup := func() {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		cleanup()
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		cleanup()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, absPath)
 }
 
 // Get returns a single memory in this scope along with its linked evidence IDs.
@@ -820,9 +927,9 @@ func (h *ScopedHandle) GetEvidence(ctx context.Context, evidenceID string) (Evid
 	var ev Evidence
 	var sourceKind, pathsJSON, hashesJSON, createdAt string
 	err := h.store.db.QueryRowContext(ctx, `
-		SELECT id, scope_key, source_kind, body, session_id, entry_id, file_paths_json, file_hashes_json, created_at
+		SELECT id, scope_key, source_kind, body, session_id, entry_id, file_paths_json, file_hashes_json, git_commit, created_at
 		FROM evidence WHERE id = ? AND scope_key = ?`, evidenceID, h.scopeKey,
-	).Scan(&ev.ID, &ev.ScopeKey, &sourceKind, &ev.Body, &ev.SessionID, &ev.EntryID, &pathsJSON, &hashesJSON, &createdAt)
+	).Scan(&ev.ID, &ev.ScopeKey, &sourceKind, &ev.Body, &ev.SessionID, &ev.EntryID, &pathsJSON, &hashesJSON, &ev.GitCommit, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Evidence{}, ErrNotFound
 	}
@@ -846,13 +953,15 @@ func (h *ScopedHandle) List(ctx context.Context, status Status) ([]Memory, error
 		rows, err = h.store.db.QueryContext(ctx, `
 			SELECT id, scope_key, kind, subject, predicate, value, canonical_key, status,
 			       valid_from, valid_to, recorded_at, expired_at, created_by, approved_by,
-			       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason
+			       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason,
+			       verified_file_hashes_json, verified_git_commit
 			FROM memories WHERE scope_key = ? ORDER BY recorded_at DESC`, h.scopeKey)
 	} else {
 		rows, err = h.store.db.QueryContext(ctx, `
 			SELECT id, scope_key, kind, subject, predicate, value, canonical_key, status,
 			       valid_from, valid_to, recorded_at, expired_at, created_by, approved_by,
-			       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason
+			       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason,
+			       verified_file_hashes_json, verified_git_commit
 			FROM memories WHERE scope_key = ? AND status = ? ORDER BY recorded_at DESC`, h.scopeKey, string(status))
 	}
 	if err != nil {
@@ -912,8 +1021,19 @@ func (h *ScopedHandle) ListDueForReview(ctx context.Context) ([]Memory, error) {
 // ConfirmReviewed marks a verified memory as re-confirmed still valid by a human, resetting
 // its review timer and clearing any stale flag. Only ActorHuman is permitted.
 func (h *ScopedHandle) ConfirmReviewed(ctx context.Context, actor Actor, memoryID string) (Memory, error) {
+	return h.ConfirmReviewedWithOptions(ctx, actor, memoryID, ConfirmOptions{})
+}
+
+// ConfirmReviewedWithOptions marks a memory as re-confirmed still valid by a human, refreshing
+// verified_file_hashes_json and verified_git_commit when RepoRoot is provided. Missing cited
+// files block confirmation with MissingCitedFilesError unless opts.DropMissing is set.
+func (h *ScopedHandle) ConfirmReviewedWithOptions(ctx context.Context, actor Actor, memoryID string, opts ConfirmOptions) (Memory, error) {
 	if actor != ActorHuman {
 		return Memory{}, ErrUnauthorizedActor
+	}
+	var headCommit string
+	if opts.RepoRoot != "" && h.scopeKey != ScopeSystem {
+		headCommit = GitHeadCommit(ctx, opts.RepoRoot)
 	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
@@ -925,14 +1045,73 @@ func (h *ScopedHandle) ConfirmReviewed(ctx context.Context, actor Actor, memoryI
 		rollbackConn(conn)
 		return Memory{}, err
 	}
+	if mem.Status != StatusVerified {
+		rollbackConn(conn)
+		return Memory{}, fmt.Errorf("%w: only verified memories can be confirmed (status=%s)", ErrInvalidInput, mem.Status)
+	}
 	beforeJSON, _ := json.Marshal(mem)
-	if _, err := conn.ExecContext(ctx, `
-		UPDATE memories SET last_reviewed_at = ?, stale_reason = '' WHERE id = ? AND scope_key = ?`,
-		formatTime(now), mem.ID, h.scopeKey,
-	); err != nil {
+
+	trackedPaths, err := citedFilePathsConn(ctx, conn, h.scopeKey, mem)
+	if err != nil {
 		rollbackConn(conn)
 		return Memory{}, err
 	}
+
+	if opts.RepoRoot != "" && h.scopeKey != ScopeSystem && len(trackedPaths) > 0 {
+		newHashes := map[string]string{}
+		var missingPaths []string
+		for _, relPath := range trackedPaths {
+			realFull, ok := ContainPathInRoot(opts.RepoRoot, relPath)
+			if !ok {
+				continue
+			}
+			digest, hashErr := HashFile(realFull)
+			if errors.Is(hashErr, os.ErrNotExist) {
+				if !opts.DropMissing {
+					missingPaths = append(missingPaths, relPath)
+				}
+				continue
+			}
+			if hashErr != nil {
+				rollbackConn(conn)
+				return Memory{}, fmt.Errorf("memory: hash cited file %s: %w", relPath, hashErr)
+			}
+			newHashes[relPath] = digest
+		}
+		if len(missingPaths) > 0 {
+			rollbackConn(conn)
+			return Memory{}, &MissingCitedFilesError{Paths: missingPaths}
+		}
+		rawHashes, err := json.Marshal(newHashes)
+		if err != nil {
+			rollbackConn(conn)
+			return Memory{}, err
+		}
+		newCommit := headCommit
+		if newCommit == "" {
+			newCommit = mem.VerifiedGitCommit
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE memories
+			SET last_reviewed_at = ?, stale_reason = '', verified_file_hashes_json = ?, verified_git_commit = ?
+			WHERE id = ? AND scope_key = ?`,
+			formatTime(now), string(rawHashes), newCommit, mem.ID, h.scopeKey,
+		); err != nil {
+			rollbackConn(conn)
+			return Memory{}, err
+		}
+		mem.VerifiedFileHashes = newHashes
+		mem.VerifiedGitCommit = newCommit
+	} else {
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE memories SET last_reviewed_at = ?, stale_reason = '' WHERE id = ? AND scope_key = ?`,
+			formatTime(now), mem.ID, h.scopeKey,
+		); err != nil {
+			rollbackConn(conn)
+			return Memory{}, err
+		}
+	}
+
 	mem.LastReviewedAt = &now
 	mem.StaleReason = ""
 	afterJSON, _ := json.Marshal(mem)
@@ -943,7 +1122,66 @@ func (h *ScopedHandle) ConfirmReviewed(ctx context.Context, actor Actor, memoryI
 	if err := commitConn(ctx, conn); err != nil {
 		return Memory{}, err
 	}
+	if mem.Status == StatusVerified {
+		if err := h.syncExportedCopies(ctx); err != nil {
+			return mem, err
+		}
+	}
 	return mem, nil
+}
+
+// DiffMemory returns the working-tree git diff for a memory's cited files relative to its
+// verified_git_commit (if set) or the latest linked evidence git_commit.
+func (h *ScopedHandle) DiffMemory(ctx context.Context, memoryID, repoRoot string) (string, error) {
+	if h.scopeKey == ScopeSystem {
+		return "", fmt.Errorf("%w: diff is not supported for system-scoped memories", ErrInvalidInput)
+	}
+	repoRoot = strings.TrimSpace(repoRoot)
+	if repoRoot == "" {
+		return "", fmt.Errorf("%w: repo root is required", ErrInvalidInput)
+	}
+
+	conn, err := h.store.db.Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	mem, err := getMemoryConn(ctx, conn, h.scopeKey, memoryID)
+	if err != nil {
+		_ = conn.Close()
+		return "", err
+	}
+	baseCommit := strings.TrimSpace(mem.VerifiedGitCommit)
+	if baseCommit == "" {
+		rows, qErr := conn.QueryContext(ctx, `
+			SELECT e.git_commit FROM evidence e
+			JOIN memory_evidence me ON me.evidence_id = e.id
+			WHERE me.memory_id = ? AND e.scope_key = ? AND e.git_commit != ''
+			ORDER BY e.created_at DESC
+			LIMIT 1`, mem.ID, h.scopeKey)
+		if qErr != nil {
+			_ = conn.Close()
+			return "", qErr
+		}
+		if rows.Next() {
+			var sha string
+			if err := rows.Scan(&sha); err == nil {
+				baseCommit = strings.TrimSpace(sha)
+			}
+		}
+		_ = rows.Close()
+	}
+	paths, err := citedFilePathsConn(ctx, conn, h.scopeKey, mem)
+	_ = conn.Close()
+	if err != nil {
+		return "", err
+	}
+	if baseCommit == "" {
+		return "", fmt.Errorf("%w: memory %s has no recorded git commit", ErrInvalidInput, memoryID)
+	}
+	if len(paths) == 0 {
+		return "", fmt.Errorf("%w: memory %s has no cited files", ErrInvalidInput, memoryID)
+	}
+	return GitDiffWorkingTree(ctx, repoRoot, baseCommit, paths)
 }
 
 // Edit updates a memory's value in place as a human editing surface, checking tombstones,
@@ -958,6 +1196,18 @@ func (h *ScopedHandle) Edit(ctx context.Context, actor Actor, memoryID, newValue
 	}
 	if ContainsSelfScaffolding(newValue) {
 		return Memory{}, ErrSelfCapture
+	}
+	settings := LoadSettings()
+	sanitized, ruleIDs, matchFields, secretBlocked := ApplySecretGuard(
+		map[string]string{"value": newValue, "reason": reason},
+		settings.SecretGuard, settings.SecretGuardPII, settings.SecretGuardAllowlist,
+	)
+	if secretBlocked {
+		return Memory{}, &SecretDetectedError{RuleIDs: ruleIDs, Fields: matchFields}
+	}
+	if sanitized != nil {
+		newValue = sanitized["value"]
+		reason = sanitized["reason"]
 	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
@@ -1085,6 +1335,10 @@ func (h *ScopedHandle) LiftTombstone(ctx context.Context, actor Actor, tombstone
 	if actor != ActorHuman {
 		return ErrUnauthorizedActor
 	}
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
+	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
 	if err != nil {
@@ -1177,7 +1431,11 @@ func supersedeConn(ctx context.Context, conn *sql.Conn, scopeKey, oldID, newID s
 	}
 	oldMem.ExpiredAt = &now
 	afterJSON, _ := json.Marshal(oldMem)
-	return appendAuditConn(ctx, conn, now, actor, "supersede", scopeKey, oldID, string(beforeJSON), string(afterJSON), "superseded by "+newID)
+	if err := appendAuditConn(ctx, conn, now, actor, "supersede", scopeKey, oldID, string(beforeJSON), string(afterJSON), "superseded by "+newID); err != nil {
+		return err
+	}
+	_, err = cascadeDependsOnStaleConn(ctx, conn, oldMem, "superseded by "+newID, now)
+	return err
 }
 
 func indexMemoryConn(ctx context.Context, conn *sql.Conn, m Memory, evidenceBody string) error {
@@ -1207,7 +1465,8 @@ func getMemoryConn(ctx context.Context, conn *sql.Conn, scopeKey, memoryID strin
 	row := conn.QueryRowContext(ctx, `
 		SELECT id, scope_key, kind, subject, predicate, value, canonical_key, status,
 		       valid_from, valid_to, recorded_at, expired_at, created_by, approved_by,
-		       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason
+		       approved_at, last_reviewed_at, review_interval_days, supersedes_id, stale_reason,
+		       verified_file_hashes_json, verified_git_commit
 		FROM memories WHERE id = ? AND scope_key = ?`, memoryID, scopeKey)
 	m, err := scanMemoryRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1229,6 +1488,62 @@ func getMemoryConn(ctx context.Context, conn *sql.Conn, scopeKey, memoryID strin
 		m.EvidenceIDs = append(m.EvidenceIDs, evID)
 	}
 	return m, evRows.Err()
+}
+
+func citedFilePathsConn(ctx context.Context, conn *sql.Conn, scopeKey string, mem Memory) ([]string, error) {
+	seen := map[string]bool{}
+	if mem.VerifiedFileHashes != nil {
+		for p := range mem.VerifiedFileHashes {
+			if p = strings.TrimSpace(p); p != "" {
+				seen[p] = true
+			}
+		}
+	} else {
+		rows, err := conn.QueryContext(ctx, `
+			SELECT e.file_paths_json, e.file_hashes_json FROM evidence e
+			JOIN memory_evidence me ON me.evidence_id = e.id
+			WHERE me.memory_id = ? AND e.scope_key = ?`, mem.ID, scopeKey)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var pathsJSON, hashesJSON string
+			if err := rows.Scan(&pathsJSON, &hashesJSON); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			var paths []string
+			if json.Unmarshal([]byte(pathsJSON), &paths) == nil {
+				for _, p := range paths {
+					if p = strings.TrimSpace(p); p != "" {
+						seen[p] = true
+					}
+				}
+			}
+			var hashes map[string]string
+			if json.Unmarshal([]byte(hashesJSON), &hashes) == nil {
+				for p := range hashes {
+					if p = strings.TrimSpace(p); p != "" {
+						seen[p] = true
+					}
+				}
+			}
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func concatEvidenceBodiesConn(ctx context.Context, conn *sql.Conn, memoryID string) (string, error) {
@@ -1259,10 +1574,12 @@ func scanMemoryRow(row rowScanner) (Memory, error) {
 	var m Memory
 	var kind, status, validFrom, recordedAt, createdBy, approvedBy string
 	var validTo, expiredAt, approvedAt, lastReviewedAt sql.NullString
+	var verifiedHashesJSON string
 	if err := row.Scan(
 		&m.ID, &m.ScopeKey, &kind, &m.Subject, &m.Predicate, &m.Value, &m.CanonicalKey,
 		&status, &validFrom, &validTo, &recordedAt, &expiredAt, &createdBy, &approvedBy,
 		&approvedAt, &lastReviewedAt, &m.ReviewIntervalDays, &m.SupersedesID, &m.StaleReason,
+		&verifiedHashesJSON, &m.VerifiedGitCommit,
 	); err != nil {
 		return Memory{}, err
 	}
@@ -1276,5 +1593,11 @@ func scanMemoryRow(row rowScanner) (Memory, error) {
 	m.ApprovedBy = Actor(approvedBy)
 	m.ApprovedAt = parseNullableTime(approvedAt)
 	m.LastReviewedAt = parseNullableTime(lastReviewedAt)
+	if strings.TrimSpace(verifiedHashesJSON) != "" {
+		parsed := map[string]string{}
+		if json.Unmarshal([]byte(verifiedHashesJSON), &parsed) == nil && parsed != nil {
+			m.VerifiedFileHashes = parsed
+		}
+	}
 	return m, nil
 }

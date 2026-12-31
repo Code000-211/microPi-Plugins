@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -17,6 +17,40 @@ const (
 	maxRecallLimit        = 20
 	defaultRecallMaxChars = 4000
 )
+
+// stopWords lists English and common prompt-filler words stripped before the FTS5 token cap.
+// Language/tool identifiers (go, make, rust, nix, c, r, sh, ts, js, py, sql, git, ssh, cli, api,
+// db, io, ui, id, os, fs, kv, ci, cd, pr, gc, ip) are intentionally excluded.
+var stopWords = map[string]bool{
+	"a": true, "about": true, "after": true, "all": true, "also": true,
+	"an": true, "and": true, "any": true, "are": true, "as": true,
+	"at": true, "be": true, "been": true, "before": true, "being": true,
+	"but": true, "by": true, "can": true, "check": true, "code": true,
+	"could": true, "did": true, "do": true, "does": true, "down": true,
+	"even": true, "file": true, "fix": true, "for": true, "from": true,
+	"get": true, "got": true, "had": true, "has": true, "have": true,
+	"he": true, "help": true, "her": true, "here": true, "him": true,
+	"how": true, "if": true, "in": true, "into": true, "is": true,
+	"it": true, "its": true, "just": true, "know": true, "let": true,
+	"like": true, "look": true, "me": true, "more": true, "most": true,
+	"my": true, "need": true, "no": true, "not": true, "now": true,
+	"of": true, "off": true, "on": true, "only": true, "or": true,
+	"our": true, "out": true, "over": true, "please": true, "run": true,
+	"running": true, "see": true, "she": true, "should": true, "show": true,
+	"so": true, "some": true, "still": true, "tell": true, "test": true,
+	"tests": true, "than": true, "that": true, "the": true, "their": true,
+	"them": true, "then": true, "there": true, "these": true, "they": true,
+	"thing": true, "things": true, "this": true, "those": true, "to": true,
+	"up": true, "use": true, "using": true, "very": true, "want": true,
+	"was": true, "way": true, "we": true, "were": true, "what": true,
+	"when": true, "where": true, "which": true, "who": true, "why": true,
+	"will": true, "with": true, "work": true, "working": true, "works": true,
+	"would": true, "yes": true, "you": true, "your": true,
+}
+
+func isStopWord(tok string) bool {
+	return stopWords[strings.ToLower(tok)]
+}
 
 // Recall searches verified persistent memories strictly within this handle's bound scope.
 // It enforces both result count (Limit as a hard upper bound) and character budget, records
@@ -63,11 +97,13 @@ func (h *ScopedHandle) Recall(ctx context.Context, q RecallQuery) (RecallResult,
 			args  []any
 			query strings.Builder
 		)
+		// Column weights: memory_id=0, scope_key=0, kind=0, subject=10, predicate=6, value=8, evidence_body=1.
 		query.WriteString(`
 			SELECT m.id, m.scope_key, m.kind, m.subject, m.predicate, m.value, m.canonical_key,
 			       m.status, m.valid_from, m.valid_to, m.recorded_at, m.expired_at, m.created_by,
 			       m.approved_by, m.approved_at, m.last_reviewed_at, m.review_interval_days,
-			       m.supersedes_id, m.stale_reason, bm25(memories_fts) AS rank
+			       m.supersedes_id, m.stale_reason, m.verified_file_hashes_json, m.verified_git_commit,
+			       bm25(memories_fts, 0.0, 0.0, 0.0, 10.0, 6.0, 8.0, 1.0) AS rank
 			FROM memories_fts
 			JOIN memories m ON m.id = memories_fts.memory_id
 			WHERE memories_fts MATCH ?
@@ -101,7 +137,8 @@ func (h *ScopedHandle) Recall(ctx context.Context, q RecallQuery) (RecallResult,
 			SELECT m.id, m.scope_key, m.kind, m.subject, m.predicate, m.value, m.canonical_key,
 			       m.status, m.valid_from, m.valid_to, m.recorded_at, m.expired_at, m.created_by,
 			       m.approved_by, m.approved_at, m.last_reviewed_at, m.review_interval_days,
-			       m.supersedes_id, m.stale_reason, 0.0 AS rank
+			       m.supersedes_id, m.stale_reason, m.verified_file_hashes_json, m.verified_git_commit,
+			       0.0 AS rank
 			FROM memories m
 			WHERE ` + scopeClause + `
 			  AND m.status IN (?, ?, ?, ?)
@@ -134,28 +171,12 @@ func (h *ScopedHandle) Recall(ctx context.Context, q RecallQuery) (RecallResult,
 	}
 	var scanned []rawHit
 	for rows.Next() {
-		var m Memory
-		var kind, status, validFrom, recordedAt, createdBy, approvedBy string
-		var sqlValidTo, sqlExpiredAt, sqlApprovedAt, sqlLastReviewedAt sql.NullString
 		var rank float64
-		if err := rows.Scan(
-			&m.ID, &m.ScopeKey, &kind, &m.Subject, &m.Predicate, &m.Value, &m.CanonicalKey,
-			&status, &validFrom, &sqlValidTo, &recordedAt, &sqlExpiredAt, &createdBy, &approvedBy,
-			&sqlApprovedAt, &sqlLastReviewedAt, &m.ReviewIntervalDays, &m.SupersedesID, &m.StaleReason, &rank,
-		); err != nil {
+		m, err := scanRecallMemory(rows, &rank)
+		if err != nil {
 			_ = rows.Close()
 			return RecallResult{}, err
 		}
-		m.Kind = Kind(kind)
-		m.Status = Status(status)
-		m.ValidFrom = parseTime(validFrom)
-		m.ValidTo = parseNullableTime(sqlValidTo)
-		m.RecordedAt = parseTime(recordedAt)
-		m.ExpiredAt = parseNullableTime(sqlExpiredAt)
-		m.CreatedBy = Actor(createdBy)
-		m.ApprovedBy = Actor(approvedBy)
-		m.ApprovedAt = parseNullableTime(sqlApprovedAt)
-		m.LastReviewedAt = parseNullableTime(sqlLastReviewedAt)
 
 		// Defense in depth: verify the store honored the bound scope (+ optional ScopeSystem).
 		allowedScope := m.ScopeKey == h.scopeKey || (q.IncludeSystem && m.ScopeKey == ScopeSystem)
@@ -169,19 +190,25 @@ func (h *ScopedHandle) Recall(ctx context.Context, q RecallQuery) (RecallResult,
 		_ = rows.Close()
 		return RecallResult{}, err
 	}
-	// Release the single SQLite connection before running follow-up staleness/telemetry queries.
+	// Release the single SQLite connection before running follow-up staleness/expansion/telemetry queries.
 	_ = rows.Close()
 
 	var (
 		allCandidateIDs []string
 		hits            []RecallHit
 		injectedIDs     []string
+		primarySet      = map[string]bool{}
 		usedChars       int
 		dropped         int
 	)
 	for _, item := range scanned {
 		m := item.mem
 		allCandidateIDs = append(allCandidateIDs, m.ID)
+		score := -item.rank
+		if q.MinScore > 0 && q.AsOfRecorded == nil && score < q.MinScore {
+			dropped++
+			continue
+		}
 		if len(hits) >= limit {
 			dropped++
 			continue
@@ -189,11 +216,11 @@ func (h *ScopedHandle) Recall(ctx context.Context, q RecallQuery) (RecallResult,
 
 		var changed []string
 		if q.RepoRoot != "" && m.ScopeKey != ScopeSystem {
-			changed = h.checkFileStaleness(ctx, m.ID, q.RepoRoot)
+			changed = h.checkFileStaleness(ctx, m, q.RepoRoot)
 		}
 		hit := RecallHit{
 			Memory:       m,
-			Score:        -item.rank,
+			Score:        score,
 			ChangedFiles: changed,
 			ReviewDue:    IsReviewDue(m, now),
 		}
@@ -205,9 +232,32 @@ func (h *ScopedHandle) Recall(ctx context.Context, q RecallQuery) (RecallResult,
 		usedChars += len(line)
 		hits = append(hits, hit)
 		injectedIDs = append(injectedIDs, m.ID)
+		primarySet[m.ID] = true
 	}
 
-	h.recordRetrievalEvent(ctx, q.Query, allCandidateIDs, injectedIDs, dropped)
+	// Second pass for 1-hop ruled_out_by expansion so expansions never consume limit slots,
+	// never duplicate primary hits, and never starve primary hits of char budget.
+	if q.AsOfRecorded == nil && len(hits) > 0 {
+		expandedSet := map[string]bool{}
+		for i := range hits {
+			deadEnds := h.linkedDeadEndsFor(ctx, hits[i].Memory.ID, q.IncludeSystem)
+			for _, d := range deadEnds {
+				if primarySet[d.ID] || expandedSet[d.ID] {
+					continue
+				}
+				expCost := 1 + len(formatLinkedDeadEndLine(d))
+				if usedChars+expCost > maxChars {
+					continue
+				}
+				hits[i].LinkedDeadEnds = append(hits[i].LinkedDeadEnds, d)
+				injectedIDs = append(injectedIDs, d.ID)
+				expandedSet[d.ID] = true
+				usedChars += expCost
+			}
+		}
+	}
+
+	h.recordRetrievalEvent(ctx, q.SessionID, q.Query, allCandidateIDs, injectedIDs, dropped)
 
 	res := RecallResult{
 		Hits:         hits,
@@ -217,66 +267,149 @@ func (h *ScopedHandle) Recall(ctx context.Context, q RecallQuery) (RecallResult,
 	return res, nil
 }
 
-func (h *ScopedHandle) checkFileStaleness(ctx context.Context, memoryID, repoRoot string) []string {
+func scanRecallMemory(rows *sql.Rows, rank *float64) (Memory, error) {
+	var m Memory
+	var kind, status, validFrom, recordedAt, createdBy, approvedBy string
+	var sqlValidTo, sqlExpiredAt, sqlApprovedAt, sqlLastReviewedAt sql.NullString
+	var verifiedHashesJSON string
+	dest := []any{
+		&m.ID, &m.ScopeKey, &kind, &m.Subject, &m.Predicate, &m.Value, &m.CanonicalKey,
+		&status, &validFrom, &sqlValidTo, &recordedAt, &sqlExpiredAt, &createdBy, &approvedBy,
+		&sqlApprovedAt, &sqlLastReviewedAt, &m.ReviewIntervalDays, &m.SupersedesID, &m.StaleReason,
+		&verifiedHashesJSON, &m.VerifiedGitCommit,
+	}
+	if rank != nil {
+		dest = append(dest, rank)
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return Memory{}, err
+	}
+	m.Kind = Kind(kind)
+	m.Status = Status(status)
+	m.ValidFrom = parseTime(validFrom)
+	m.ValidTo = parseNullableTime(sqlValidTo)
+	m.RecordedAt = parseTime(recordedAt)
+	m.ExpiredAt = parseNullableTime(sqlExpiredAt)
+	m.CreatedBy = Actor(createdBy)
+	m.ApprovedBy = Actor(approvedBy)
+	m.ApprovedAt = parseNullableTime(sqlApprovedAt)
+	m.LastReviewedAt = parseNullableTime(sqlLastReviewedAt)
+	if strings.TrimSpace(verifiedHashesJSON) != "" {
+		parsed := map[string]string{}
+		if json.Unmarshal([]byte(verifiedHashesJSON), &parsed) == nil && parsed != nil {
+			m.VerifiedFileHashes = parsed
+		}
+	}
+	return m, nil
+}
+
+func (h *ScopedHandle) linkedDeadEndsFor(ctx context.Context, decisionID string, includeSystem bool) []Memory {
+	scopeClause := "m.scope_key = ?"
+	linkScopeClause := "ml.scope_key = ?"
+	scopeArgs := []any{h.scopeKey}
+	if includeSystem && h.scopeKey != ScopeSystem {
+		scopeClause = "m.scope_key IN (?, ?)"
+		linkScopeClause = "ml.scope_key IN (?, ?)"
+		scopeArgs = []any{h.scopeKey, ScopeSystem}
+	}
+	args := []any{decisionID, string(LinkRuledOutBy), string(StatusVerified), string(KindDeadEnd)}
+	args = append(args, scopeArgs...)
+	args = append(args, scopeArgs...)
+
 	rows, err := h.store.db.QueryContext(ctx, `
-		SELECT e.file_hashes_json FROM evidence e
-		JOIN memory_evidence me ON me.evidence_id = e.id
-		WHERE me.memory_id = ? AND e.scope_key = ?`, memoryID, h.scopeKey)
+		SELECT m.id, m.scope_key, m.kind, m.subject, m.predicate, m.value, m.canonical_key,
+		       m.status, m.valid_from, m.valid_to, m.recorded_at, m.expired_at, m.created_by,
+		       m.approved_by, m.approved_at, m.last_reviewed_at, m.review_interval_days,
+		       m.supersedes_id, m.stale_reason, m.verified_file_hashes_json, m.verified_git_commit
+		FROM memory_links ml
+		JOIN memories m ON m.id = ml.from_id
+		WHERE ml.to_id = ?
+		  AND ml.rel_type = ?
+		  AND m.status = ?
+		  AND m.kind = ?
+		  AND `+scopeClause+`
+		  AND `+linkScopeClause+`
+		ORDER BY m.recorded_at DESC`, args...)
 	if err != nil {
 		return nil
 	}
 	defer func() { _ = rows.Close() }()
-	var changed []string
-	cleanRoot, err := filepath.EvalSymlinks(repoRoot)
-	if err != nil {
-		cleanRoot, _ = filepath.Abs(repoRoot)
-	}
-	cleanRoot = filepath.Clean(cleanRoot)
-	seen := map[string]bool{}
+	var out []Memory
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		m, err := scanRecallMemory(rows, nil)
+		if err != nil {
 			continue
 		}
-		var hashes map[string]string
-		if json.Unmarshal([]byte(raw), &hashes) != nil {
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil
+	}
+	return out
+}
+
+func (h *ScopedHandle) checkFileStaleness(ctx context.Context, m Memory, repoRoot string) []string {
+	var baseline map[string]string
+	if m.VerifiedFileHashes != nil {
+		baseline = m.VerifiedFileHashes
+	} else {
+		rows, err := h.store.db.QueryContext(ctx, `
+			SELECT e.file_hashes_json FROM evidence e
+			JOIN memory_evidence me ON me.evidence_id = e.id
+			WHERE me.memory_id = ? AND e.scope_key = ?`, m.ID, h.scopeKey)
+		if err != nil {
+			return nil
+		}
+		baseline = map[string]string{}
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				continue
+			}
+			var hashes map[string]string
+			if json.Unmarshal([]byte(raw), &hashes) != nil {
+				continue
+			}
+			for relPath, wantHash := range hashes {
+				if wantHash == "" {
+					continue
+				}
+				if _, exists := baseline[relPath]; !exists {
+					baseline[relPath] = wantHash
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+	if len(baseline) == 0 {
+		return nil
+	}
+
+	paths := make([]string, 0, len(baseline))
+	for relPath := range baseline {
+		paths = append(paths, relPath)
+	}
+	sort.Strings(paths)
+
+	var changed []string
+	for _, relPath := range paths {
+		wantHash := baseline[relPath]
+		if wantHash == "" {
 			continue
 		}
-		for relPath, wantHash := range hashes {
-			if seen[relPath] || wantHash == "" {
-				continue
-			}
-			// Reject absolute paths and any relative/symlink escape outside repoRoot.
-			if filepath.IsAbs(relPath) {
-				continue
-			}
-			joined := filepath.Clean(filepath.Join(cleanRoot, relPath))
-			rel, relErr := filepath.Rel(cleanRoot, joined)
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				continue
-			}
-			realFull, symErr := filepath.EvalSymlinks(joined)
-			if symErr != nil {
-				// File was deleted or moved; treat as changed only if its parent stays inside repoRoot.
-				seen[relPath] = true
-				changed = append(changed, relPath)
-				continue
-			}
-			realRel, realRelErr := filepath.Rel(cleanRoot, realFull)
-			if realRelErr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
-				continue
-			}
-			gotHash, err := HashFile(realFull)
-			if err != nil || gotHash != wantHash {
-				seen[relPath] = true
-				changed = append(changed, relPath)
-			}
+		realFull, ok := ContainPathInRoot(repoRoot, relPath)
+		if !ok {
+			continue
+		}
+		gotHash, err := HashFile(realFull)
+		if err != nil || gotHash != wantHash {
+			changed = append(changed, relPath)
 		}
 	}
 	return changed
 }
 
-func (h *ScopedHandle) recordRetrievalEvent(ctx context.Context, query string, candidateIDs, injectedIDs []string, dropped int) {
+func (h *ScopedHandle) recordRetrievalEvent(ctx context.Context, sessionID, query string, candidateIDs, injectedIDs []string, dropped int) {
 	candJSON, _ := json.Marshal(candidateIDs)
 	if candidateIDs == nil {
 		candJSON = []byte("[]")
@@ -286,9 +419,9 @@ func (h *ScopedHandle) recordRetrievalEvent(ctx context.Context, query string, c
 		injJSON = []byte("[]")
 	}
 	_, _ = h.store.db.ExecContext(ctx, `
-		INSERT INTO retrieval_events(id, ts, scope_key, query, candidate_ids_json, injected_ids_json, dropped_count)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		"ret_"+uuid.NewString()[:12], formatTime(h.store.now()), h.scopeKey, query,
+		INSERT INTO retrieval_events(id, ts, scope_key, session_id, query, candidate_ids_json, injected_ids_json, dropped_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ret_"+uuid.NewString()[:12], formatTime(h.store.now()), h.scopeKey, sessionID, query,
 		string(candJSON), string(injJSON), dropped,
 	)
 }
@@ -333,7 +466,22 @@ func formatRecallLine(hit RecallHit) string {
 	case hit.ReviewDue:
 		meta = append(meta, "review due")
 	}
-	return fmt.Sprintf("- [%s] %s (%s): %s", strings.Join(meta, " | "), subject, predicate, value)
+	var b strings.Builder
+	fmt.Fprintf(&b, "- [%s] %s (%s): %s", strings.Join(meta, " | "), subject, predicate, value)
+	for _, d := range hit.LinkedDeadEnds {
+		b.WriteByte('\n')
+		b.WriteString(formatLinkedDeadEndLine(d))
+	}
+	return b.String()
+}
+
+func formatLinkedDeadEndLine(d Memory) string {
+	return fmt.Sprintf("  - [ruled_out_by %s] %s (%s): %s",
+		escapeFenceTags(d.ID),
+		escapeFenceTags(d.Subject),
+		escapeFenceTags(d.Predicate),
+		escapeFenceTags(d.Value),
+	)
 }
 
 func escapeFenceTags(s string) string {
@@ -349,15 +497,21 @@ func escapeLike(s string) string {
 }
 
 // buildFTSQuery tokenizes a user query into safe quoted FTS5 OR-terms so punctuation and
-// FTS operators in raw prompts cannot trigger SQLite syntax errors.
+// FTS operators in raw prompts cannot trigger SQLite syntax errors. Stop words are stripped
+// before applying the 16-token cap, falling back to raw tokens if every token is a stop word.
 func buildFTSQuery(raw string) string {
-	var tokens []string
+	var rawTokens []string
+	var filtered []string
 	var cur strings.Builder
 	hasAlnum := false
 	flush := func() {
 		if cur.Len() > 0 && hasAlnum {
 			tok := cur.String()
-			tokens = append(tokens, `"`+strings.ReplaceAll(tok, `"`, `""`)+`"`)
+			quoted := `"` + strings.ReplaceAll(tok, `"`, `""`) + `"`
+			rawTokens = append(rawTokens, quoted)
+			if !isStopWord(tok) {
+				filtered = append(filtered, quoted)
+			}
 		}
 		cur.Reset()
 		hasAlnum = false
@@ -373,6 +527,10 @@ func buildFTSQuery(raw string) string {
 		}
 	}
 	flush()
+	tokens := filtered
+	if len(tokens) == 0 {
+		tokens = rawTokens
+	}
 	if len(tokens) == 0 {
 		return ""
 	}

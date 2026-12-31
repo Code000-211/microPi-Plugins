@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "title": "Memory",
+  "file": "memory.json",
+  "settings": [
+    {
+      "key": "enabled",
+      "label": "Enable persistent memory",
+      "description": "Enable opt-in SQLite FTS5 cross-session memory.",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "autoRecall",
+      "label": "Auto-recall at turn start",
+      "description": "Automatically inject bounded verified memories at the start of each turn.",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "autoRecallLimit",
+      "label": "Auto-recall max memories",
+      "description": "Maximum number of verified memories injected per turn.",
+      "type": "int",
+      "default": 5,
+      "min": 1,
+      "max": 50
+    },
+    {
+      "key": "autoRecallMaxChars",
+      "label": "Auto-recall max chars",
+      "description": "Maximum total character budget for injected auto-recall block.",
+      "type": "int",
+      "default": 2000,
+      "min": 200,
+      "max": 32000
+    },
+    {
+      "key": "autoRecallMinScore",
+      "label": "Auto-recall min BM25 score",
+      "description": "Minimum weighted BM25 score floor for turn-start auto-recall (0 = off, recommended for small corpora).",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "max": 100
+    },
+    {
+      "key": "reviewIntervalDays",
+      "label": "Review interval (days)",
+      "description": "Days before a verified memory becomes due for human re-review (0 disables).",
+      "type": "int",
+      "default": 30,
+      "min": 0,
+      "max": 3650
+    },
+    {
+      "key": "includeSystemInRecall",
+      "label": "Include system scope in recall",
+      "description": "Also search system-wide memories when recalling in a project scope.",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "checkFileStaleness",
+      "label": "Check cited file staleness",
+      "description": "Compare stored evidence file hashes against the working tree on recall.",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "secretGuard",
+      "label": "Secret guard mode",
+      "description": "How writes containing detected credentials/keys are handled before SQLite commit.",
+      "type": "choice",
+      "default": "block",
+      "choices": ["block", "redact", "off"]
+    },
+    {
+      "key": "secretGuardPII",
+      "label": "Secret guard: scan PII",
+      "description": "Also detect opt-in PII patterns (emails, private IPs, SSH hosts) in the secret guard.",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "secretGuardAllowlist",
+      "label": "Secret guard allowlist",
+      "description": "Comma-separated secret guard rule IDs exempt from enforcement.",
+      "type": "stringList",
+      "default": []
+    },
+    {
+      "key": "similarityThreshold",
+      "label": "Near-duplicate threshold",
+      "description": "Jaccard similarity threshold for near-duplicate and paraphrased-tombstone advisories.",
+      "type": "float",
+      "default": 0.55,
+      "min": 0.1,
+      "max": 1.0
+    }
+  ]
+}
