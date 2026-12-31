@@ -67,7 +67,7 @@ func GitDiffWorkingTree(ctx context.Context, repoRoot, baseCommit string, filePa
 	validPaths := make([]string, 0, len(filePaths))
 	seen := make(map[string]bool, len(filePaths))
 	for _, p := range filePaths {
-		if strings.TrimSpace(p) == "" || strings.HasPrefix(p, "-") {
+		if strings.TrimSpace(p) == "" || strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") {
 			continue
 		}
 		resolved, ok := ContainPathInRoot(cleanRoot, p)
@@ -75,7 +75,7 @@ func GitDiffWorkingTree(ctx context.Context, repoRoot, baseCommit string, filePa
 			continue
 		}
 		rel, err := filepath.Rel(cleanRoot, resolved)
-		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "-") {
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "-") || strings.HasPrefix(rel, ":") {
 			continue
 		}
 		rel = filepath.ToSlash(rel)
@@ -98,12 +98,14 @@ func GitDiffWorkingTree(ctx context.Context, repoRoot, baseCommit string, filePa
 		defer cancel()
 	}
 
-	args := make([]string, 0, 5+len(validPaths))
-	args = append(args, "diff", "--no-color", "--no-ext-diff", baseCommit, "--")
+	args := make([]string, 0, 8+len(validPaths))
+	args = append(args, "-c", "core.fsmonitor=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", baseCommit, "--")
 	args = append(args, validPaths...)
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = cleanRoot
+	cmd.Env = append(os.Environ(), "GIT_LITERAL_PATHSPECS=1")
+	cmd.WaitDelay = 2 * time.Second
 	stdout := &cappedBuffer{max: maxGitDiffBytes}
 	stderr := &cappedBuffer{max: maxGitStderrBytes}
 	cmd.Stdout = stdout

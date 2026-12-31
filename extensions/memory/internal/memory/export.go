@@ -170,7 +170,32 @@ func writeExportFileForFormat(ctx context.Context, h *ScopedHandle, absPath stri
 	return atomicWriteExportFile(absPath, data)
 }
 
+var reservedExportFilenames = map[string]bool{
+	"settings.json":     true,
+	"auth.json":         true,
+	"oauth.json":        true,
+	"models.json":       true,
+	"models-store.json": true,
+	"keybindings.json":  true,
+	"mcp.json":          true,
+	"crashes.json":      true,
+	"trust.json":        true,
+	"memory.json":       true,
+	"memory.db":         true,
+}
+
 func atomicWriteExportFile(absPath string, data []byte) error {
+	if reservedExportFilenames[strings.ToLower(filepath.Base(absPath))] {
+		return fmt.Errorf("%w: refusing to overwrite reserved configuration/database file %q", ErrInvalidInput, filepath.Base(absPath))
+	}
+	if info, err := os.Lstat(absPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: export target %q must not be a symlink", ErrInvalidInput, absPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%w: export target %q is a directory", ErrInvalidInput, absPath)
+		}
+	}
 	dir := filepath.Dir(absPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -189,6 +214,10 @@ func atomicWriteExportFile(absPath string, data []byte) error {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		cleanup()
 		return err
 	}
@@ -421,11 +450,25 @@ func (h *ScopedHandle) ImportFile(ctx context.Context, actor Actor, path string)
 }
 
 func readImportFileCapped(path string, maxBytes int64) ([]byte, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: import path %q must be a regular file", ErrInvalidInput, path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: import path %q must be a regular file", ErrInvalidInput, path)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err

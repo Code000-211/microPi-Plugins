@@ -1,44 +1,46 @@
 {
   "version": 1,
-  "title": "fastxiv",
+  "title": "FastXiV",
   "file": "fastxiv.json",
   "settings": [
     {
       "key": "enabled",
-      "label": "Enabled",
-      "description": "Enable FastXiV arXiv search and library tools",
+      "label": "Enable FastXiV",
+      "description": "Enable local arXiv paper search and harvesting tools.",
       "type": "bool",
       "default": false
     },
     {
       "key": "dataDir",
       "label": "Data directory",
-      "description": "Directory for FastXiV index data (empty uses FASTXIV_DATA, XDG_DATA_HOME/fastxiv, or ~/.local/share/fastxiv)",
+      "description": "Custom local directory for the FastXiV index and paper cache (leave blank for default).",
       "type": "string",
       "default": ""
     },
     {
       "key": "categories",
-      "label": "Categories",
-      "description": "Comma-separated arXiv categories or archive wildcards (e.g. cs.AI, math.*, or all)",
+      "label": "Default arXiv categories",
+      "description": "Comma-separated arXiv categories to harvest and search (e.g. cs.AI, cs.LG, cs.CL).",
       "type": "stringList",
-      "default": ["cs.AI", "cs.CL", "cs.LG", "cs.IR", "cs.MA", "cs.NE", "stat.ML"]
+      "default": []
     },
     {
       "key": "prior",
-      "label": "Citation prior",
-      "description": "Weight applied to citation counts when re-ranking matches (0 disables)",
+      "label": "Citation prior weight",
+      "description": "Weight for PageRank/citation prior in hybrid ranking (0..1).",
       "type": "float",
-      "default": 0.2,
-      "min": 0
+      "default": 0.15,
+      "min": 0,
+      "max": 1
     },
     {
       "key": "pool",
-      "label": "Re-rank pool",
-      "description": "Number of top text matches re-ranked when citations are loaded",
+      "label": "Candidate pool size",
+      "description": "Number of BM25 candidates re-ranked per query.",
       "type": "int",
       "default": 200,
-      "min": 1
+      "min": 10,
+      "max": 5000
     }
   ]
 }

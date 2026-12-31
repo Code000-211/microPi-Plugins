@@ -20,7 +20,9 @@ const (
 	SecretGuardOff = "off"
 
 	// DefaultAutoRecallMinScore is the default weighted BM25 floor for turn-start auto-recall.
-	DefaultAutoRecallMinScore = 5.0
+	// Set to 0.0 so small corpora (N < 21, where FTS5 IDF yields low/zero BM25 scores even on
+	// exact subject matches) still recall cleanly; users with large corpora can raise it.
+	DefaultAutoRecallMinScore = 0.0
 	// DefaultSimilarityThreshold is the default near-duplicate/paraphrased-tombstone score threshold.
 	DefaultSimilarityThreshold = 0.55
 )

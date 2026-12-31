@@ -66,6 +66,9 @@ func (h *ScopedHandle) writeMemory(ctx context.Context, actor Actor, in Proposal
 		"predicate":     in.Predicate,
 		"value":         in.Value,
 		"evidence_body": in.EvidenceBody,
+		"git_commit":    in.GitCommit,
+		"session_id":    in.SessionID,
+		"entry_id":      in.EntryID,
 	}
 	for i, p := range in.FilePaths {
 		if p != "" {
@@ -81,6 +84,9 @@ func (h *ScopedHandle) writeMemory(ctx context.Context, actor Actor, in Proposal
 		if k != "" {
 			guardFields[fmt.Sprintf("file_hash_key[%d]", i)] = k
 		}
+		if v := in.FileHashes[k]; v != "" {
+			guardFields[fmt.Sprintf("file_hash_val[%d]", i)] = v
+		}
 	}
 	sanitized, ruleIDs, matchFields, secretBlocked := ApplySecretGuard(
 		guardFields, settings.SecretGuard, settings.SecretGuardPII, settings.SecretGuardAllowlist,
@@ -93,6 +99,9 @@ func (h *ScopedHandle) writeMemory(ctx context.Context, actor Actor, in Proposal
 		in.Predicate = sanitized["predicate"]
 		in.Value = sanitized["value"]
 		in.EvidenceBody = sanitized["evidence_body"]
+		in.GitCommit = sanitized["git_commit"]
+		in.SessionID = sanitized["session_id"]
+		in.EntryID = sanitized["entry_id"]
 		if len(in.FilePaths) > 0 {
 			pathsCopy := make([]string, len(in.FilePaths))
 			copy(pathsCopy, in.FilePaths)
@@ -417,7 +426,29 @@ func (h *ScopedHandle) Retract(ctx context.Context, actor Actor, memoryID, reaso
 	return h.rejectOrRetract(ctx, actor, memoryID, StatusRetracted, "retract", reason)
 }
 
+func guardAuditReason(reason string) (string, error) {
+	if strings.TrimSpace(reason) == "" {
+		return reason, nil
+	}
+	settings := LoadSettings()
+	sanitized, ruleIDs, matchFields, blocked := ApplySecretGuard(
+		map[string]string{"reason": reason},
+		settings.SecretGuard, settings.SecretGuardPII, settings.SecretGuardAllowlist,
+	)
+	if blocked {
+		return "", &SecretDetectedError{RuleIDs: ruleIDs, Fields: matchFields}
+	}
+	if sanitized != nil {
+		return sanitized["reason"], nil
+	}
+	return reason, nil
+}
+
 func (h *ScopedHandle) rejectOrRetract(ctx context.Context, actor Actor, memoryID string, newStatus Status, action, reason string) error {
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
+	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
 	if err != nil {
@@ -565,6 +596,10 @@ func (h *ScopedHandle) ForgetMemory(ctx context.Context, actor Actor, memoryID, 
 	if actor != ActorHuman {
 		return ErrUnauthorizedActor
 	}
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
+	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
 	if err != nil {
@@ -611,6 +646,10 @@ func (h *ScopedHandle) ForgetMemory(ctx context.Context, actor Actor, memoryID, 
 func (h *ScopedHandle) ForgetEvidence(ctx context.Context, actor Actor, evidenceID, reason string) error {
 	if actor != ActorHuman {
 		return ErrUnauthorizedActor
+	}
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
 	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)
@@ -1006,6 +1045,10 @@ func (h *ScopedHandle) ConfirmReviewedWithOptions(ctx context.Context, actor Act
 		rollbackConn(conn)
 		return Memory{}, err
 	}
+	if mem.Status != StatusVerified {
+		rollbackConn(conn)
+		return Memory{}, fmt.Errorf("%w: only verified memories can be confirmed (status=%s)", ErrInvalidInput, mem.Status)
+	}
 	beforeJSON, _ := json.Marshal(mem)
 
 	trackedPaths, err := citedFilePathsConn(ctx, conn, h.scopeKey, mem)
@@ -1291,6 +1334,10 @@ func (h *ScopedHandle) Tombstones(ctx context.Context) ([]RejectedValue, error) 
 func (h *ScopedHandle) LiftTombstone(ctx context.Context, actor Actor, tombstoneID, reason string) error {
 	if actor != ActorHuman {
 		return ErrUnauthorizedActor
+	}
+	var err error
+	if reason, err = guardAuditReason(reason); err != nil {
+		return err
 	}
 	now := h.store.now()
 	conn, err := h.store.beginImmediate(ctx)

@@ -48,7 +48,7 @@ var (
 	secretRules = []secretRule{
 		{
 			id:      "pem_private_key",
-			pattern: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n(?:(?:[^\r\n-][^\r\n]*)?\r?\n)*-----END [A-Z0-9 ]*PRIVATE KEY-----)?`),
+			pattern: regexp.MustCompile(`-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:\r?\n[+-]?[A-Za-z0-9+/= :_-]{16,})+)?`),
 		},
 		{
 			id:      "aws_access_key",
@@ -68,7 +68,7 @@ var (
 		},
 		{
 			id:      "openai_api_key",
-			pattern: regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`),
+			pattern: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}`),
 			validate: func(text string, start, end int) bool {
 				return !strings.HasPrefix(text[start:end], "sk-ant-")
 			},

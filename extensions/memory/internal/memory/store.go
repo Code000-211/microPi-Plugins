@@ -189,9 +189,9 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA foreign_keys = ON;",
-		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA synchronous = NORMAL;",
 	}
 	for _, p := range pragmas {
@@ -365,6 +365,10 @@ func (s *Store) migrate() error {
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVer); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		rollback()
 		return fmt.Errorf("memory: read schema version: %w", err)
+	}
+	if maxVer > currentSchemaVersion {
+		rollback()
+		return fmt.Errorf("memory: database schema version %d is newer than supported version %d", maxVer, currentSchemaVersion)
 	}
 	if maxVer == 1 {
 		// Upgrade existing v1 databases by adding periodic review tracking columns.

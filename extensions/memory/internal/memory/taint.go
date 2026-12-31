@@ -64,7 +64,7 @@ func taintContentTokens(s string) map[string]bool {
 		out[tok] = true
 	}
 	for _, r := range normalized {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			cur.WriteRune(r)
 		} else {
 			flush()
