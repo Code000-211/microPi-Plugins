@@ -2,9 +2,12 @@ package memory
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -23,6 +26,20 @@ const (
 	DefaultAutoRecallMinScore = 0.0
 	// DefaultSimilarityThreshold is the default near-duplicate/paraphrased-tombstone score threshold.
 	DefaultSimilarityThreshold = 0.55
+
+	// Schema-aligned bounds shared with extensions/memory/settings.schema.json.
+	minAutoRecallLimit     = 1
+	maxAutoRecallLimit     = 50
+	minAutoRecallMaxChars  = 200
+	maxAutoRecallMaxChars  = 32000
+	minAutoRecallMinScore  = 0.0
+	maxAutoRecallMinScore  = 100.0
+	minReviewIntervalDays  = 0
+	maxReviewIntervalDays  = 3650
+	minSimilarityThreshold = 0.1
+	maxSimilarityThreshold = 1.0
+
+	maxSettingsBytes = 1 << 20 // 1 MiB
 )
 
 // Settings holds persistent memory configuration in ~/.micropi/agent/memory.json.
@@ -76,15 +93,25 @@ func normalizeSettings(s *Settings) {
 	defs := DefaultSettings()
 	if s.AutoRecallLimit <= 0 {
 		s.AutoRecallLimit = defs.AutoRecallLimit
+	} else if s.AutoRecallLimit > maxAutoRecallLimit {
+		s.AutoRecallLimit = maxAutoRecallLimit
 	}
 	if s.AutoRecallMaxChars <= 0 {
 		s.AutoRecallMaxChars = defs.AutoRecallMaxChars
+	} else if s.AutoRecallMaxChars < minAutoRecallMaxChars {
+		s.AutoRecallMaxChars = minAutoRecallMaxChars
+	} else if s.AutoRecallMaxChars > maxAutoRecallMaxChars {
+		s.AutoRecallMaxChars = maxAutoRecallMaxChars
 	}
-	if s.AutoRecallMinScore < 0 || math.IsNaN(s.AutoRecallMinScore) || math.IsInf(s.AutoRecallMinScore, 0) {
-		s.AutoRecallMinScore = 0
+	if s.AutoRecallMinScore < minAutoRecallMinScore || math.IsNaN(s.AutoRecallMinScore) || math.IsInf(s.AutoRecallMinScore, 0) {
+		s.AutoRecallMinScore = minAutoRecallMinScore
+	} else if s.AutoRecallMinScore > maxAutoRecallMinScore {
+		s.AutoRecallMinScore = maxAutoRecallMinScore
 	}
-	if s.ReviewIntervalDays < 0 {
+	if s.ReviewIntervalDays < minReviewIntervalDays {
 		s.ReviewIntervalDays = DefaultReviewIntervalDays
+	} else if s.ReviewIntervalDays > maxReviewIntervalDays {
+		s.ReviewIntervalDays = maxReviewIntervalDays
 	}
 	switch strings.ToLower(strings.TrimSpace(s.SecretGuard)) {
 	case SecretGuardBlock:
@@ -96,37 +123,67 @@ func normalizeSettings(s *Settings) {
 	default:
 		s.SecretGuard = SecretGuardBlock
 	}
-	if s.SimilarityThreshold <= 0 || s.SimilarityThreshold > 1 || math.IsNaN(s.SimilarityThreshold) {
+	if s.SimilarityThreshold <= 0 || s.SimilarityThreshold > maxSimilarityThreshold || math.IsNaN(s.SimilarityThreshold) || math.IsInf(s.SimilarityThreshold, 0) {
 		s.SimilarityThreshold = DefaultSimilarityThreshold
+	} else if s.SimilarityThreshold < minSimilarityThreshold {
+		s.SimilarityThreshold = minSimilarityThreshold
 	}
 }
 
 var agentDirFunc atomic.Pointer[func() (string, error)]
 
 // SetAgentDir configures the callback that resolves the µPi agent config directory.
-func SetAgentDir(fn func() (string, error)) { agentDirFunc.Store(&fn) }
-
-// SettingsPath returns the path to memory.json inside the µPi agent directory.
-func SettingsPath() string {
-	if fn := agentDirFunc.Load(); fn != nil {
-		if resolved, err := (*fn)(); err == nil && resolved != "" {
-			return filepath.Join(resolved, "memory.json")
-		}
+func SetAgentDir(fn func() (string, error)) {
+	if fn == nil {
+		agentDirFunc.Store(nil)
+		return
 	}
-	if dir := os.Getenv("MICROPI_CODING_AGENT_DIR"); dir != "" {
-		return filepath.Join(dir, "memory.json")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(".", ".micropi", "agent", "memory.json")
-	}
-	return filepath.Join(home, ".micropi", "agent", "memory.json")
+	agentDirFunc.Store(&fn)
 }
 
-// LoadSettings reads memory.json over DefaultSettings. A missing or invalid file returns defaults.
+// SettingsPath returns the path to memory.json inside the resolved µPi agent directory.
+func SettingsPath() string {
+	return ResolvePaths().SettingsPath
+}
+
+func readRegularSettingsFile(path string, maxBytes int64) ([]byte, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("settings file %q must not be a symlink", path)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("settings file %q must be a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("settings file %q changed or is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("settings file %q exceeds size limit (%d bytes)", path, maxBytes)
+	}
+	return data, nil
+}
+
+// LoadSettings reads memory.json over DefaultSettings. A missing, non-regular,
+// symlinked, oversized, or invalid file returns defaults.
 func LoadSettings() Settings {
 	s := DefaultSettings()
-	data, err := os.ReadFile(SettingsPath())
+	data, err := readRegularSettingsFile(SettingsPath(), maxSettingsBytes)
 	if err != nil {
 		return s
 	}
@@ -151,10 +208,23 @@ func IsEnabled() bool {
 	return LoadSettings().Enabled
 }
 
-// SaveSettings atomically persists s to memory.json.
+// SaveSettings atomically persists s to memory.json, refusing symlinks or non-regular targets.
 func SaveSettings(s Settings) error {
 	normalizeSettings(&s)
 	path := SettingsPath()
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("settings file %q must not be a symlink", path)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("settings file %q is a directory", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("settings file %q must be a regular file", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -181,6 +251,10 @@ func SaveSettings(s Settings) error {
 		cleanup()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -197,4 +271,207 @@ func SaveEnabled(enabled bool) error {
 	s := LoadSettings()
 	s.Enabled = enabled
 	return SaveSettings(s)
+}
+
+// ConfigKeys returns all supported memory.json setting keys in display order.
+func ConfigKeys() []string {
+	return []string{
+		"enabled",
+		"autoRecall",
+		"autoRecallLimit",
+		"autoRecallMaxChars",
+		"autoRecallMinScore",
+		"reviewIntervalDays",
+		"includeSystemInRecall",
+		"checkFileStaleness",
+		"secretGuard",
+		"secretGuardPII",
+		"secretGuardAllowlist",
+		"similarityThreshold",
+	}
+}
+
+// GetSettingValue returns the formatted string representation of key in s.
+func GetSettingValue(s Settings, key string) (string, bool) {
+	switch key {
+	case "enabled":
+		return strconv.FormatBool(s.Enabled), true
+	case "autoRecall":
+		return strconv.FormatBool(s.AutoRecall), true
+	case "autoRecallLimit":
+		return strconv.Itoa(s.AutoRecallLimit), true
+	case "autoRecallMaxChars":
+		return strconv.Itoa(s.AutoRecallMaxChars), true
+	case "autoRecallMinScore":
+		return strconv.FormatFloat(s.AutoRecallMinScore, 'f', -1, 64), true
+	case "reviewIntervalDays":
+		return strconv.Itoa(s.ReviewIntervalDays), true
+	case "includeSystemInRecall":
+		return strconv.FormatBool(s.IncludeSystemInRecall), true
+	case "checkFileStaleness":
+		return strconv.FormatBool(s.CheckFileStaleness), true
+	case "secretGuard":
+		return s.SecretGuard, true
+	case "secretGuardPII":
+		return strconv.FormatBool(s.SecretGuardPII), true
+	case "secretGuardAllowlist":
+		return strings.Join(s.SecretGuardAllowlist, ","), true
+	case "similarityThreshold":
+		return strconv.FormatFloat(s.SimilarityThreshold, 'f', -1, 64), true
+	default:
+		return "", false
+	}
+}
+
+// ApplySettingValue parses and validates rawVal for key and updates s in place.
+func ApplySettingValue(s *Settings, key, rawVal string) error {
+	if s == nil {
+		return fmt.Errorf("settings pointer is nil")
+	}
+	v := strings.TrimSpace(rawVal)
+	switch key {
+	case "enabled":
+		b, err := parseConfigBool(key, v)
+		if err != nil {
+			return err
+		}
+		s.Enabled = b
+	case "autoRecall":
+		b, err := parseConfigBool(key, v)
+		if err != nil {
+			return err
+		}
+		s.AutoRecall = b
+	case "autoRecallLimit":
+		n, err := strconv.Atoi(v)
+		if err != nil || n < minAutoRecallLimit || n > maxAutoRecallLimit {
+			return fmt.Errorf("%s must be an integer in [%d, %d], got %q", key, minAutoRecallLimit, maxAutoRecallLimit, rawVal)
+		}
+		s.AutoRecallLimit = n
+	case "autoRecallMaxChars":
+		n, err := strconv.Atoi(v)
+		if err != nil || n < minAutoRecallMaxChars || n > maxAutoRecallMaxChars {
+			return fmt.Errorf("%s must be an integer in [%d, %d], got %q", key, minAutoRecallMaxChars, maxAutoRecallMaxChars, rawVal)
+		}
+		s.AutoRecallMaxChars = n
+	case "autoRecallMinScore":
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < minAutoRecallMinScore || f > maxAutoRecallMinScore {
+			return fmt.Errorf("%s must be a finite number in [%g, %g], got %q", key, minAutoRecallMinScore, maxAutoRecallMinScore, rawVal)
+		}
+		s.AutoRecallMinScore = f
+	case "reviewIntervalDays":
+		n, err := strconv.Atoi(v)
+		if err != nil || n < minReviewIntervalDays || n > maxReviewIntervalDays {
+			return fmt.Errorf("%s must be an integer in [%d, %d], got %q", key, minReviewIntervalDays, maxReviewIntervalDays, rawVal)
+		}
+		s.ReviewIntervalDays = n
+	case "includeSystemInRecall":
+		b, err := parseConfigBool(key, v)
+		if err != nil {
+			return err
+		}
+		s.IncludeSystemInRecall = b
+	case "checkFileStaleness":
+		b, err := parseConfigBool(key, v)
+		if err != nil {
+			return err
+		}
+		s.CheckFileStaleness = b
+	case "secretGuard":
+		mode := strings.ToLower(v)
+		switch mode {
+		case SecretGuardBlock, SecretGuardRedact, SecretGuardOff:
+			s.SecretGuard = mode
+		default:
+			return fmt.Errorf("%s must be one of %q, %q, or %q, got %q", key, SecretGuardBlock, SecretGuardRedact, SecretGuardOff, rawVal)
+		}
+	case "secretGuardPII":
+		b, err := parseConfigBool(key, v)
+		if err != nil {
+			return err
+		}
+		s.SecretGuardPII = b
+	case "secretGuardAllowlist":
+		if v == "" {
+			s.SecretGuardAllowlist = nil
+			return nil
+		}
+		parts := strings.Split(v, ",")
+		seen := make(map[string]struct{}, len(parts))
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			id := strings.TrimSpace(part)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+		if len(out) == 0 {
+			s.SecretGuardAllowlist = nil
+		} else {
+			s.SecretGuardAllowlist = out
+		}
+	case "similarityThreshold":
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < minSimilarityThreshold || f > maxSimilarityThreshold {
+			return fmt.Errorf("%s must be a number in [%g, %g], got %q", key, minSimilarityThreshold, maxSimilarityThreshold, rawVal)
+		}
+		s.SimilarityThreshold = f
+	default:
+		return fmt.Errorf("unknown memory setting %q (valid: %s)", key, strings.Join(ConfigKeys(), ", "))
+	}
+	return nil
+}
+
+// ResetSettingValue restores key in s to its default value from DefaultSettings.
+func ResetSettingValue(s *Settings, key string) error {
+	if s == nil {
+		return fmt.Errorf("settings pointer is nil")
+	}
+	defs := DefaultSettings()
+	switch key {
+	case "enabled":
+		s.Enabled = defs.Enabled
+	case "autoRecall":
+		s.AutoRecall = defs.AutoRecall
+	case "autoRecallLimit":
+		s.AutoRecallLimit = defs.AutoRecallLimit
+	case "autoRecallMaxChars":
+		s.AutoRecallMaxChars = defs.AutoRecallMaxChars
+	case "autoRecallMinScore":
+		s.AutoRecallMinScore = defs.AutoRecallMinScore
+	case "reviewIntervalDays":
+		s.ReviewIntervalDays = defs.ReviewIntervalDays
+	case "includeSystemInRecall":
+		s.IncludeSystemInRecall = defs.IncludeSystemInRecall
+	case "checkFileStaleness":
+		s.CheckFileStaleness = defs.CheckFileStaleness
+	case "secretGuard":
+		s.SecretGuard = defs.SecretGuard
+	case "secretGuardPII":
+		s.SecretGuardPII = defs.SecretGuardPII
+	case "secretGuardAllowlist":
+		s.SecretGuardAllowlist = nil
+	case "similarityThreshold":
+		s.SimilarityThreshold = defs.SimilarityThreshold
+	default:
+		return fmt.Errorf("unknown memory setting %q (valid: %s)", key, strings.Join(ConfigKeys(), ", "))
+	}
+	return nil
+}
+
+func parseConfigBool(key, raw string) (bool, error) {
+	switch strings.ToLower(raw) {
+	case "1", "true", "on", "yes":
+		return true, nil
+	case "0", "false", "off", "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be a boolean (true/false/on/off/1/0/yes/no), got %q", key, raw)
+	}
 }
