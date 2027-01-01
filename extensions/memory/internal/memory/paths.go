@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // ResolvedPaths holds the canonical and legacy filesystem paths used by both
@@ -145,6 +146,29 @@ func ResolvePaths() ResolvedPaths {
 	}
 }
 
+func acquireMigrationLock(lockPath string) (func(), error) {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		// Break stale lockfiles left by a crashed process.
+		if info, statErr := os.Lstat(lockPath); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for memory migration lock %s", lockPath)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // MigrateLegacyDB moves a pre-alignment database from paths.LegacyDBPath (along with any
 // -wal and -shm sidecars) to paths.DBPath when only the legacy DB exists. If both files
 // exist, canonical is left untouched and a non-fatal dualWarning is returned.
@@ -152,20 +176,38 @@ func MigrateLegacyDB(paths ResolvedPaths) (migrated bool, dualWarning string, er
 	if paths.LegacyDBPath == "" || filepath.Clean(paths.LegacyDBPath) == filepath.Clean(paths.DBPath) {
 		return false, "", nil
 	}
-	if _, err := os.Stat(paths.LegacyDBPath); err != nil {
+	// Fast unlocked check before creating directories or taking the migration lock.
+	if _, err := os.Lstat(paths.LegacyDBPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, "", nil
 		}
 		return false, "", fmt.Errorf("stat legacy memory DB %s: %w", paths.LegacyDBPath, err)
 	}
-	if _, err := os.Stat(paths.DBPath); err == nil {
-		return false, fmt.Sprintf("duplicate memory DB detected at %s (using canonical %s)", paths.LegacyDBPath, paths.DBPath), nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, "", fmt.Errorf("stat canonical memory DB %s: %w", paths.DBPath, err)
-	}
 
 	if err := os.MkdirAll(filepath.Dir(paths.DBPath), 0o700); err != nil {
 		return false, "", fmt.Errorf("create memory DB directory %s: %w", filepath.Dir(paths.DBPath), err)
+	}
+	unlock, err := acquireMigrationLock(paths.DBPath + ".migrate.lock")
+	if err != nil {
+		return false, "", err
+	}
+	defer unlock()
+
+	// Re-check both paths under the exclusive migration lock to prevent concurrent-startup races.
+	legacyInfo, err := os.Lstat(paths.LegacyDBPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "", nil
+		}
+		return false, "", fmt.Errorf("stat legacy memory DB %s: %w", paths.LegacyDBPath, err)
+	}
+	if !legacyInfo.Mode().IsRegular() {
+		return false, "", fmt.Errorf("refusing to migrate non-regular legacy memory DB %s", paths.LegacyDBPath)
+	}
+	if _, err := os.Lstat(paths.DBPath); err == nil {
+		return false, fmt.Sprintf("duplicate memory DB detected at %s (using canonical %s)", paths.LegacyDBPath, paths.DBPath), nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, "", fmt.Errorf("stat canonical memory DB %s: %w", paths.DBPath, err)
 	}
 
 	// Move sidecars before the main database so paths.DBPath acts as the commit point.
@@ -174,12 +216,17 @@ func MigrateLegacyDB(paths ResolvedPaths) (migrated bool, dualWarning string, er
 	for _, suffix := range suffixes {
 		src := paths.LegacyDBPath + suffix
 		dst := paths.DBPath + suffix
-		if _, err := os.Stat(src); err != nil {
+		info, err := os.Lstat(src)
+		if err != nil {
 			if errors.Is(err, os.ErrNotExist) && suffix != "" {
 				continue
 			}
 			rollbackMoves(moved)
 			return false, "", fmt.Errorf("stat legacy memory file %s: %w", src, err)
+		}
+		if !info.Mode().IsRegular() {
+			rollbackMoves(moved)
+			return false, "", fmt.Errorf("refusing to migrate non-regular legacy memory file %s", src)
 		}
 		if err := moveFileWithFallback(src, dst); err != nil {
 			rollbackMoves(moved)
@@ -209,7 +256,11 @@ func moveFileWithFallback(src, dst string) error {
 	if err := copyFileFsync(src, dst); err != nil {
 		return err
 	}
-	return os.Remove(src)
+	if err := os.Remove(src); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
 }
 
 func copyFileFsync(src, dst string) error {
@@ -220,9 +271,6 @@ func copyFileFsync(src, dst string) error {
 	defer func() { _ = in.Close() }()
 
 	mode := os.FileMode(0o600)
-	if info, err := in.Stat(); err == nil && info.Mode().Perm() != 0 {
-		mode = info.Mode().Perm()
-	}
 
 	dir := filepath.Dir(dst)
 	out, err := os.CreateTemp(dir, ".memory-migrate-*.tmp")

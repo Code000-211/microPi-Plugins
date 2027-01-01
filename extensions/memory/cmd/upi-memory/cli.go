@@ -753,13 +753,17 @@ func (s *cliSession) cmdReview(args []string) error {
 			ch = sh
 		}
 		item := reviewItem{Scope: scopeTag, Memory: m}
-		if simV, simT, simErr := ch.FindSimilarForMemory(s.ctx, m.ID, settings.IncludeSystemInRecall, settings.SimilarityThreshold); simErr == nil {
-			item.SimilarVerified = simV
-			item.SimilarTombstones = simT
+		simV, simT, simErr := ch.FindSimilarForMemory(s.ctx, m.ID, settings.IncludeSystemInRecall, settings.SimilarityThreshold)
+		if simErr != nil {
+			return simErr
 		}
-		if taints, taintErr := ch.CandidateTaints(s.ctx, m.ID); taintErr == nil {
-			item.CandidateTaints = taints
+		item.SimilarVerified = simV
+		item.SimilarTombstones = simT
+		taints, taintErr := ch.CandidateTaints(s.ctx, m.ID)
+		if taintErr != nil {
+			return taintErr
 		}
+		item.CandidateTaints = taints
 		items = append(items, item)
 	}
 	if s.jsonMode {
@@ -1580,24 +1584,29 @@ func (s *cliSession) cmdExports(args []string) error {
 		}
 		arg := strings.Join(args[1:], " ")
 		resolved := resolvePathInCWD(s.cwd, arg)
+		candidates := []string{arg}
+		if resolved != arg {
+			if strings.HasPrefix(arg, "exp_") {
+				candidates = []string{arg, resolved}
+			} else {
+				candidates = []string{resolved, arg}
+			}
+		}
 		removedScope := ""
 		for _, pair := range []struct {
 			label string
 			h     *memory.ScopedHandle
 		}{{"project", ph}, {"system", sh}} {
-			if err := pair.h.RemoveExportCopy(s.ctx, arg); err == nil {
-				removedScope = pair.label
-				break
-			} else if !errors.Is(err, memory.ErrNotFound) {
-				return err
-			}
-			if resolved != arg {
-				if err := pair.h.RemoveExportCopy(s.ctx, resolved); err == nil {
+			for _, cand := range candidates {
+				if err := pair.h.RemoveExportCopy(s.ctx, cand); err == nil {
 					removedScope = pair.label
 					break
 				} else if !errors.Is(err, memory.ErrNotFound) {
 					return err
 				}
+			}
+			if removedScope != "" {
+				break
 			}
 		}
 		if removedScope == "" {

@@ -292,11 +292,25 @@ func installCLI(ctx context.Context, srcDir, targetDir, configRoot string) (binP
 
 	cmd := exec.CommandContext(buildCtx, goBin, "build", "-o", tmpPath, "./cmd/upi-memory")
 	cmd.Dir = srcDir
-	overrides := map[string]string{"CGO_ENABLED": "0"}
+	baseEnv := os.Environ()
+	overrides := map[string]string{
+		"CGO_ENABLED": "0",
+		"GOTOOLCHAIN": "local",
+		"GOWORK":      "off",
+	}
 	if goRoot != "" {
 		overrides["GOROOT"] = goRoot
+	} else {
+		filtered := make([]string, 0, len(baseEnv))
+		for _, kv := range baseEnv {
+			if strings.HasPrefix(kv, "GOROOT=") {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		baseEnv = filtered
 	}
-	cmd.Env = withEnvOverride(os.Environ(), overrides)
+	cmd.Env = withEnvOverride(baseEnv, overrides)
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -357,6 +371,9 @@ func parseInstallCLIArgs(args []string) (dir, src string, err error) {
 			}
 			i++
 			dir = args[i]
+			if strings.TrimSpace(dir) == "" {
+				return "", "", fmt.Errorf("missing value for --dir")
+			}
 		case strings.HasPrefix(tok, "--dir="):
 			dir = strings.TrimPrefix(tok, "--dir=")
 			if strings.TrimSpace(dir) == "" {
@@ -368,6 +385,9 @@ func parseInstallCLIArgs(args []string) (dir, src string, err error) {
 			}
 			i++
 			src = args[i]
+			if strings.TrimSpace(src) == "" {
+				return "", "", fmt.Errorf("missing value for --src")
+			}
 		case strings.HasPrefix(tok, "--src="):
 			src = strings.TrimPrefix(tok, "--src=")
 			if strings.TrimSpace(src) == "" {
@@ -390,6 +410,9 @@ func parseUninstallCLIArgs(args []string) (dir string, err error) {
 			}
 			i++
 			dir = args[i]
+			if strings.TrimSpace(dir) == "" {
+				return "", fmt.Errorf("missing value for --dir")
+			}
 		case strings.HasPrefix(tok, "--dir="):
 			dir = strings.TrimPrefix(tok, "--dir=")
 			if strings.TrimSpace(dir) == "" {
